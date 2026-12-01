@@ -1,10 +1,5 @@
-﻿#!/usr/bin/env python3
-"""Generate/update README.md tailored to the project's category.
-
-Inputs: PROBLEM_STATEMENT.md (the hackathon problem), repo tree, manifests,
-code samples, and the existing README (preserved where relevant).
-Needs GEMINI_API_KEY.
-"""
+#!/usr/bin/env python3
+"""Generate/update README.md tailored to the project's category."""
 import json, os, pathlib, sys, time, urllib.error, urllib.request
 
 SKIP = {".git", "node_modules", "venv", ".venv", "__pycache__", "dist", "build", ".github"}
@@ -27,10 +22,10 @@ def repo_files():
 
 def build_context():
     files = repo_files()
-    tree = "\n".join(str(p) for p in files[:200])
+    tree = "\n".join(str(p).replace("\\", "/") for p in files[:200])
     manifests = "\n\n".join(f"## {m}\n{read(m, 3000)}" for m in MANIFESTS if pathlib.Path(m).exists())
     code = [p for p in files if p.suffix in CODE_EXT][:10]
-    samples = "\n\n".join(f"## {p}\n{read(p, 1800)}" for p in code)
+    samples = "\n\n".join(f"## {str(p).replace(chr(92), '/')}\n{read(p, 1800)}" for p in code)
     return (f"# PROBLEM STATEMENT\n{read('PROBLEM_STATEMENT.md', 6000) or '(not provided)'}\n\n"
             f"# FILE TREE\n{tree}\n\n# MANIFESTS\n{manifests}\n\n# CODE SAMPLES\n{samples}\n\n"
             f"# EXISTING README\n{read('README.md', 8000) or '(none)'}")
@@ -56,7 +51,6 @@ CONTEXT:
 def call_gemini(key, body):
     preferred = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
     models = list(dict.fromkeys([preferred, "gemini-3.8-flash-lite", "gemini-2.5-flash"]))
-    last_err = None
 
     for model in models:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -69,19 +63,31 @@ def call_gemini(key, body):
             try:
                 with urllib.request.urlopen(req, timeout=120) as resp:
                     print(f"Generated README using {model}", flush=True)
-                    return json.load(resp)
+                    data = json.load(resp)
+                    return data["candidates"][0]["content"]["parts"][0]["text"].strip()
             except urllib.error.HTTPError as e:
-                err_body = e.read().decode("utf-8", errors="replace")
-                last_err = f"{model} HTTP {e.code}: {err_body}"
                 if e.code in (429, 500, 502, 503, 504) and attempt < 3:
                     wait = attempt * 8
                     print(f"{model} returned HTTP {e.code}, retrying in {wait}s ({attempt}/3)...", flush=True)
                     time.sleep(wait)
                 else:
-                    print(f"Switching away from {model} ({e.code})...", flush=True)
+                    print(f"Switching away from {model} (HTTP {e.code})...", flush=True)
                     break
+    return None
 
-    raise RuntimeError(f"All Gemini models failed. Last error: {last_err}")
+
+def fallback_readme():
+    files = [str(p).replace("\\", "/") for p in repo_files()]
+    problem = read("PROBLEM_STATEMENT.md", 2000).strip()
+    existing = read("README.md", 4000).strip()
+    tree_block = "\n".join(f"- `{f}`" for f in files[:30])
+    intro = problem.splitlines()[0].lstrip("# ").strip() if problem else "Automated developer workflow and repository documentation tool."
+    return (f"# {pathlib.Path.cwd().name}\n\n{intro}\n\n"
+            f"## Project Structure\n{tree_block}\n\n"
+            f"## Setup & Usage\n1. Configure `GEMINI_API_KEY` in your local environment and GitHub Repository Secrets.\n"
+            f"2. Enable local hooks via `git config core.hooksPath hooks`.\n"
+            f"3. Push changes to trigger automatic README updates.\n"
+            + (f"\n## Existing Notes\n{existing}\n" if existing and "# Project Structure" not in existing else ""))
 
 
 def main():
@@ -90,10 +96,13 @@ def main():
         sys.exit("GEMINI_API_KEY not set")
     body = json.dumps({"contents": [{"parts": [{"text": PROMPT + build_context()}]}],
                        "generationConfig": {"maxOutputTokens": 8000, "temperature": 0.3}}).encode("utf-8")
-    data = call_gemini(key, body)
-    text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-    if text.startswith("```"):
-        text = text.strip("`").removeprefix("markdown").strip()
+    text = call_gemini(key, body)
+    if text:
+        if text.startswith("```"):
+            text = text.strip("`").removeprefix("markdown").strip()
+    else:
+        print("All Gemini models returned 503/429; using structured repo fallback.", flush=True)
+        text = fallback_readme()
     pathlib.Path("README.md").write_text(text + "\n", encoding="utf-8")
     print("README.md updated", flush=True)
 
