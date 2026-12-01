@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """prepare-commit-msg helper: classify staged changes into wHACKiest prefixes.
 
-Works offline with heuristics. If ANTHROPIC_API_KEY is set, an LLM refines
+Works offline with heuristics. If GEMINI_API_KEY is set, Gemini refines
 the prefix + description using the real diff.
 """
 import json, os, re, subprocess, sys, urllib.request
@@ -70,7 +70,7 @@ def describe(prefix, files):
 
 
 def ask_llm(diff, files, ranked):
-    key = os.environ.get("ANTHROPIC_API_KEY")
+    key = os.environ.get("GEMINI_API_KEY")
     if not key:
         return None
     hint = ", ".join(f"{p}={s:g}" for p, s in ranked if s > 0)
@@ -82,15 +82,15 @@ def ask_llm(diff, files, ranked):
         f"Heuristic scores (hint only): {hint}\nFiles: {[p for _, p in files]}\n"
         f"Diff:\n{diff[:12000]}\n\nReply with the single line only."
     )
-    body = json.dumps({"model": os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5-5"),
-                       "max_tokens": 100,
-                       "messages": [{"role": "user", "content": prompt}]}).encode()
+    model = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+    body = json.dumps({"contents": [{"parts": [{"text": prompt}]}],
+                       "generationConfig": {"maxOutputTokens": 2000, "temperature": 0.2}}).encode()
     req = urllib.request.Request(
-        "https://api.anthropic.com/v1/messages", data=body,
-        headers={"x-api-key": key, "anthropic-version": "2023-06-01",
-                 "content-type": "application/json"})
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        data=body, headers={"x-goog-api-key": key, "content-type": "application/json"})
     try:
-        text = json.load(urllib.request.urlopen(req, timeout=15))["content"][0]["text"]
+        data = json.load(urllib.request.urlopen(req, timeout=20))
+        text = data["candidates"][0]["content"]["parts"][0]["text"]
         line = text.strip().splitlines()[0].strip()
         return line if MSG_RE.match(line) else None
     except Exception:

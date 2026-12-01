@@ -3,7 +3,7 @@
 
 Inputs: PROBLEM_STATEMENT.md (the hackathon problem), repo tree, manifests,
 code samples, and the existing README (preserved where relevant).
-Needs ANTHROPIC_API_KEY.
+Needs GEMINI_API_KEY.
 """
 import json, os, pathlib, sys, urllib.request
 
@@ -54,17 +54,19 @@ CONTEXT:
 
 
 def main():
-    key = os.environ.get("ANTHROPIC_API_KEY")
+    key = os.environ.get("GEMINI_API_KEY")
     if not key:
-        sys.exit("ANTHROPIC_API_KEY not set")
-    body = json.dumps({"model": os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5-5"),
-                       "max_tokens": 4000,
-                       "messages": [{"role": "user", "content": PROMPT + build_context()}]}).encode()
+        sys.exit("GEMINI_API_KEY not set")
+    model = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+    body = json.dumps({"contents": [{"parts": [{"text": PROMPT + build_context()}]}],
+                       "generationConfig": {"maxOutputTokens": 8000, "temperature": 0.3}}).encode()
     req = urllib.request.Request(
-        "https://api.anthropic.com/v1/messages", data=body,
-        headers={"x-api-key": key, "anthropic-version": "2023-06-01",
-                 "content-type": "application/json"})
-    text = json.load(urllib.request.urlopen(req, timeout=120))["content"][0]["text"].strip()
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        data=body, headers={"x-goog-api-key": key, "content-type": "application/json"})
+    data = json.load(urllib.request.urlopen(req, timeout=120))
+    text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    if text.startswith("```"):
+        text = text.strip("`").removeprefix("markdown").strip()
     pathlib.Path("README.md").write_text(text + "\n")
     print("README.md updated")
 
