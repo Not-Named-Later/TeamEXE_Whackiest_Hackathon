@@ -1,5 +1,277 @@
 const DEFAULT_BACKEND_URL = "http://127.0.0.1:8000";
 
+function safePost(port, payload) {
+  try {
+    port.postMessage(payload);
+  } catch (_err) {
+    // Port was closed by tab navigation/unload.
+  }
+}
+
+// Primary MV3 Port Bridge
+chrome.runtime.onConnect.addListener((port) => {
+  if (!port || port.name !== "groundtruth") {
+    return;
+  }
+
+  port.onMessage.addListener(async (msg) => {
+    const reqId = msg && msg.reqId;
+    const type = (msg && (msg.type || msg.action)) || "";
+    const payload = (msg && msg.payload) || {};
+
+    try {
+      if (type === "GROUNDTRUTH_AUDIT") {
+        const backendUrl = await getBackendUrl(msg.backendUrl);
+        const res = await fetchWithTimeout(
+          `${backendUrl}/audit`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          },
+          45000
+        );
+        const json = await safeParseJson(res);
+        const tabMuted = Boolean(
+          port.sender &&
+            port.sender.tab &&
+            port.sender.tab.mutedInfo &&
+            port.sender.tab.mutedInfo.muted
+        );
+
+        if (res.ok) {
+          const latestAudit = {
+            audit: json,
+            product: payload,
+            tabUrl:
+              (port.sender && port.sender.tab && port.sender.tab.url) ||
+              payload.url ||
+              "",
+            tabMuted,
+            highlightedCount: 0,
+            timestamp: Date.now(),
+          };
+          chrome.storage.local
+            .set({
+              latestAudit,
+              auditStatus: {
+                state: "done",
+                tabUrl: latestAudit.tabUrl,
+                updatedAt: Date.now(),
+              },
+            })
+            .catch(() => {});
+        }
+
+        safePost(port, {
+          reqId,
+          ok: res.ok,
+          status: res.status,
+          data: json,
+          audit: res.ok ? json : null,
+          tabMuted,
+          error: res.ok ? "" : String((json && json.detail) || `HTTP ${res.status}`),
+        });
+        return;
+      }
+
+      if (type === "GROUNDTRUTH_CHAT") {
+        const backendUrl = await getBackendUrl(msg.backendUrl);
+        const rawPrice = payload.price_inr;
+        const parsedPrice =
+          rawPrice !== null &&
+          rawPrice !== undefined &&
+          rawPrice !== "" &&
+          Number.isFinite(Number(rawPrice)) &&
+          Number(rawPrice) > 0
+            ? Number(rawPrice)
+            : null;
+
+        const cleanPayload = {
+          url: String(
+            payload.url ||
+              (port.sender && port.sender.tab && port.sender.tab.url) ||
+              ""
+          ),
+          product_title: String(payload.product_title || ""),
+          bullets: Array.isArray(payload.bullets)
+            ? payload.bullets.map((b) => String(b)).filter(Boolean).slice(0, 10)
+            : [],
+          price_inr: parsedPrice,
+          user_query: String(payload.user_query || ""),
+          distilled_keywords: Array.isArray(payload.distilled_keywords)
+            ? payload.distilled_keywords.map((k) => String(k)).filter(Boolean)
+            : [],
+          product_category: String(payload.product_category || "general_goods"),
+        };
+
+        const res = await fetchWithTimeout(
+          `${backendUrl}/chat`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(cleanPayload),
+          },
+          20000
+        );
+        const json = await safeParseJson(res);
+        safePost(port, {
+          reqId,
+          ok: res.ok,
+          status: res.status,
+          data: json,
+          reply: String((json && json.reply) || ""),
+          citations: Array.isArray(json && json.citations) ? json.citations : [],
+          used_escalation: Boolean(json && json.used_escalation),
+          error: res.ok ? "" : String((json && json.detail) || `HTTP ${res.status}`),
+        });
+        return;
+      }
+
+      if (type === "GROUNDTRUTH_AUDIO") {
+        const backendUrl = await getBackendUrl(msg.backendUrl);
+        const text = String(payload.text || "").trim();
+        if (!text) {
+          safePost(port, {
+            reqId,
+            ok: false,
+            error: "No text provided for audio synthesis.",
+          });
+          return;
+        }
+        const language = String(payload.language || "en").trim() || "en";
+
+        const res = await fetchWithTimeout(
+          `${backendUrl}/audio`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ text, language }),
+          },
+          20000
+        );
+
+        if (!res.ok) {
+          const errJson = await safeParseJson(res);
+          safePost(port, {
+            reqId,
+            ok: false,
+            status: res.status,
+            error: String((errJson && errJson.detail) || `HTTP ${res.status}`),
+          });
+          return;
+        }
+
+        const buffer = await res.arrayBuffer();
+        if (!buffer || buffer.byteLength === 0) {
+          safePost(port, {
+            reqId,
+            ok: false,
+            error: "Backend returned an empty audio stream.",
+          });
+          return;
+        }
+
+        const base64 = arrayBufferToBase64(buffer);
+        safePost(port, {
+          reqId,
+          ok: true,
+          audioDataUrl: `data:audio/mpeg;base64,${base64}`,
+          audioBase64: base64,
+          mimeType: "audio/mpeg",
+          error: "",
+        });
+        return;
+      }
+
+      if (type === "RUN_AUDIT") {
+        const result = await handleRunAudit(payload);
+        safePost(port, { reqId, ok: true, ...result });
+        return;
+      }
+
+      if (type === "DETECT_PAGE_CONTEXT") {
+        const data = await handleDetectPageContext();
+        safePost(port, { reqId, ok: true, data });
+        return;
+      }
+
+      if (type === "SCROLL_TO_CLAIM") {
+        const tabs = await chrome.tabs.query({
+          active: true,
+          lastFocusedWindow: true,
+        });
+        const activeTab = tabs[0];
+        if (!activeTab || typeof activeTab.id !== "number") {
+          safePost(port, { reqId, ok: false, error: "No active tab." });
+          return;
+        }
+        const res = await sendTabMessageWithInjection(activeTab.id, {
+          type: "SCROLL_TO_CLAIM",
+          exact_page_text: payload.exact_page_text || "",
+          index: payload.index,
+        });
+        safePost(port, { reqId, ...(res || { ok: true }) });
+        return;
+      }
+
+      if (type === "TOGGLE_HIGHLIGHTS") {
+        const tabs = await chrome.tabs.query({
+          active: true,
+          lastFocusedWindow: true,
+        });
+        const activeTab = tabs[0];
+        if (!activeTab || typeof activeTab.id !== "number") {
+          safePost(port, { reqId, ok: false, error: "No active tab." });
+          return;
+        }
+        const res = await sendTabMessageWithInjection(activeTab.id, {
+          type: "TOGGLE_HIGHLIGHTS",
+          visible: payload.visible !== false,
+        });
+        safePost(port, { reqId, ...(res || { ok: true }) });
+        return;
+      }
+
+      safePost(port, {
+        reqId,
+        ok: false,
+        error: `Unknown GroundTruth port action: ${type}`,
+      });
+    } catch (err) {
+      safePost(port, {
+        reqId,
+        ok: false,
+        error: String(err instanceof Error ? err.message : err),
+      });
+    }
+  });
+});
+
+// Minimal synchronous onMessage listener for opening mic permission or external URLs safely
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  const type = msg && (msg.type || msg.action);
+  if (type === "GROUNDTRUTH_OPEN_MIC_PERMISSION") {
+    try {
+      chrome.tabs.create({ url: chrome.runtime.getURL("permission.html") });
+      sendResponse({ ok: true });
+    } catch (err) {
+      sendResponse({ ok: false, error: String(err) });
+    }
+    return false;
+  }
+  if (type === "GROUNDTRUTH_OPEN_URL" && msg.url && /^https?:\/\//i.test(msg.url)) {
+    try {
+      chrome.tabs.create({ url: String(msg.url) });
+      sendResponse({ ok: true });
+    } catch (err) {
+      sendResponse({ ok: false, error: String(err) });
+    }
+    return false;
+  }
+  return false;
+});
+
 function configureSidePanelBehavior() {
   try {
     if (
@@ -11,27 +283,27 @@ function configureSidePanelBehavior() {
         .setPanelBehavior({ openPanelOnActionClick: true })
         .catch(() => {});
     }
-  } catch (_err) {
-    // Guard against unsupported Chrome builds
-  }
+  } catch (_err) {}
 }
 
 try {
   if (chrome.runtime && chrome.runtime.onInstalled) {
     chrome.runtime.onInstalled.addListener(() => {
       configureSidePanelBehavior();
-      if (chrome.storage && chrome.storage.local) {
-        chrome.storage.local
-          .get(["backendUrl"])
-          .then((stored) => {
-            if (!stored.backendUrl) {
-              chrome.storage.local
-                .set({ backendUrl: DEFAULT_BACKEND_URL })
-                .catch(() => {});
-            }
-          })
-          .catch(() => {});
-      }
+      try {
+        if (chrome.storage && chrome.storage.local) {
+          chrome.storage.local
+            .get(["backendUrl"])
+            .then((stored) => {
+              if (!stored || !stored.backendUrl) {
+                chrome.storage.local
+                  .set({ backendUrl: DEFAULT_BACKEND_URL })
+                  .catch(() => {});
+              }
+            })
+            .catch(() => {});
+        }
+      } catch (_storageErr) {}
     });
   }
 } catch (_err) {}
@@ -79,7 +351,7 @@ async function safeParseJson(response) {
     try {
       return JSON.parse(raw);
     } catch (_jsonErr) {
-      return { detail: raw.slice(0, 200) };
+      return { detail: raw.slice(0, 220) };
     }
   } catch (_err) {
     return {};
@@ -93,7 +365,7 @@ async function sendTabMessageWithInjection(tabId, payload) {
     try {
       await chrome.scripting.executeScript({
         target: { tabId },
-        files: ["content.js"],
+        files: ["voice_live.js", "content.js"],
       });
       return await chrome.tabs.sendMessage(tabId, payload);
     } catch (_injectError) {
@@ -104,13 +376,17 @@ async function sendTabMessageWithInjection(tabId, payload) {
 
 function arrayBufferToBase64(buffer) {
   const bytes = new Uint8Array(buffer);
-  const chunkSize = 0x8000;
-  let binary = "";
+  const chunkSize = 8192;
+  const chunks = [];
   for (let i = 0; i < bytes.length; i += chunkSize) {
-    const chunk = bytes.subarray(i, i + chunkSize);
-    binary += String.fromCharCode.apply(null, chunk);
+    const end = Math.min(i + chunkSize, bytes.length);
+    let part = "";
+    for (let j = i; j < end; j += 1) {
+      part += String.fromCharCode(bytes[j]);
+    }
+    chunks.push(part);
   }
-  return btoa(binary);
+  return btoa(chunks.join(""));
 }
 
 async function handleRunAudit(msg) {
@@ -123,7 +399,7 @@ async function handleRunAudit(msg) {
   }
   if (!isSupportedPageUrl(activeTab.url)) {
     throw new Error(
-      "Cannot audit internal browser pages. Open a product listing or demo_page.html first."
+      "Cannot audit internal browser pages. Open a product webpage or demo_page.html first."
     );
   }
 
@@ -139,10 +415,9 @@ async function handleRunAudit(msg) {
       type: "EXTRACT_PRODUCT",
     });
   } catch (err) {
-    const errMsg =
-      activeTab.url.startsWith("file://")
-        ? "Could not access local file tab. Enable 'Allow access to file URLs' in chrome://extensions or serve demo_page.html over http://127.0.0.1."
-        : `Could not read page content: ${err instanceof Error ? err.message : String(err)}`;
+    const errMsg = activeTab.url.startsWith("file://")
+      ? "Could not access local file tab. Enable 'Allow access to file URLs' in chrome://extensions or serve demo_page.html over http://127.0.0.1."
+      : `Could not read page content: ${err instanceof Error ? err.message : String(err)}`;
     await chrome.storage.local.set({
       auditStatus: { state: "error", error: errMsg, updatedAt: Date.now() },
     });
@@ -160,27 +435,36 @@ async function handleRunAudit(msg) {
   }
 
   const extracted = extractionResponse.data;
-  const productCategory = ["complex_tech", "sensitive_beauty", "simple_goods"].includes(
-    extracted.product_category
-  )
+  const VALID_CATEGORIES = new Set([
+    "cooling_appliance",
+    "home_appliance",
+    "footwear_apparel",
+    "beauty_personal_care",
+    "laptop_pc",
+    "smartphone_tablet",
+    "audio_wearable",
+    "camera_tv",
+    "general_goods",
+  ]);
+  const productCategory = VALID_CATEGORIES.has(extracted.product_category)
     ? extracted.product_category
-    : ["complex_tech", "sensitive_beauty", "simple_goods"].includes(msg.productCategory)
+    : VALID_CATEGORIES.has(msg.productCategory)
     ? msg.productCategory
-    : "complex_tech";
+    : "general_goods";
 
   const incomingPriorities = Array.isArray(msg.userPriorities)
     ? msg.userPriorities.map((p) => String(p || "").trim()).filter(Boolean)
     : [];
-  const userPriorities =
-    productCategory === "complex_tech" ? incomingPriorities : [];
+  const hasChipPriorities = productCategory !== "beauty_personal_care";
+  const userPriorities = hasChipPriorities ? incomingPriorities : [];
   const userPriority =
     userPriorities[0] ||
-    (productCategory === "complex_tech"
+    (hasChipPriorities
       ? String(msg.userPriority || "Best Value").trim() || "Best Value"
       : "");
 
   const specificQuery =
-    productCategory === "sensitive_beauty"
+    productCategory === "beauty_personal_care"
       ? String(msg.specificQuery || "").trim()
       : "";
 
@@ -200,12 +484,26 @@ async function handleRunAudit(msg) {
     url: String(extracted.url || activeTab.url || ""),
     title: String(extracted.title || activeTab.title || ""),
     bullets: Array.isArray(extracted.bullets)
-      ? extracted.bullets.map((b) => String(b)).filter(Boolean)
+      ? extracted.bullets.map((b) => String(b)).filter(Boolean).slice(0, 12)
       : [],
+    description: String(extracted.description || "").slice(0, 800),
+    specs: Array.isArray(extracted.specs)
+      ? extracted.specs.map((s) => String(s)).filter(Boolean).slice(0, 16)
+      : [],
+    page_rating:
+      typeof extracted.page_rating === "number" ? extracted.page_rating : null,
+    page_review_count:
+      typeof extracted.page_review_count === "number"
+        ? extracted.page_review_count
+        : null,
     page_reviews: Array.isArray(extracted.page_reviews)
-      ? extracted.page_reviews.map((r) => String(r)).filter(Boolean).slice(0, 5)
+      ? extracted.page_reviews.slice(0, 15)
       : [],
     seller_name: String(extracted.seller_name || ""),
+    seller_rating: String(extracted.seller_rating || ""),
+    seller_badges: Array.isArray(extracted.seller_badges)
+      ? extracted.seller_badges.map((b) => String(b)).filter(Boolean).slice(0, 4)
+      : [],
     return_policy: String(extracted.return_policy || ""),
     user_priority: userPriority || "Best Value",
     user_priorities: userPriorities,
@@ -231,7 +529,7 @@ async function handleRunAudit(msg) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(auditRequest),
       },
-      30000
+      45000
     );
   } catch (netErr) {
     const errMsg = `Could not reach backend at ${backendUrl}/audit (${
@@ -245,8 +543,7 @@ async function handleRunAudit(msg) {
 
   const auditResponse = await safeParseJson(res);
   if (!res.ok) {
-    const errMsg =
-      (auditResponse && auditResponse.detail) || `HTTP ${res.status}`;
+    const errMsg = (auditResponse && auditResponse.detail) || `HTTP ${res.status}`;
     await chrome.storage.local.set({
       auditStatus: { state: "error", error: String(errMsg), updatedAt: Date.now() },
     });
@@ -260,9 +557,6 @@ async function handleRunAudit(msg) {
       claim_markers: Array.isArray(auditResponse.claim_markers)
         ? auditResponse.claim_markers
         : [],
-      audit: auditResponse,
-      product: auditRequest,
-      tabMuted,
     });
     if (highlightResult && highlightResult.ok) {
       highlightedCount = Number(highlightResult.highlightedCount || 0);
@@ -291,8 +585,8 @@ async function handleDetectPageContext() {
   const activeTab = tabs[0];
   if (!activeTab || typeof activeTab.id !== "number" || !isSupportedPageUrl(activeTab.url)) {
     return {
-      product_category: "complex_tech",
-      tech_subtype: "phone",
+      product_category: "general_goods",
+      tech_subtype: "general_goods",
       title: "",
     };
   }
@@ -305,309 +599,8 @@ async function handleDetectPageContext() {
     }
   } catch (_err) {}
   return {
-    product_category: "complex_tech",
-    tech_subtype: "phone",
+    product_category: "general_goods",
+    tech_subtype: "general_goods",
     title: activeTab.title || "",
   };
 }
-
-// Strictly synchronous (NON-async) message listener so Chrome keeps async channels open reliably.
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  const action = msg && (msg.type || msg.action);
-  if (!action || typeof action !== "string") {
-    return false;
-  }
-
-  if (action === "GROUNDTRUTH_PING") {
-    sendResponse({ ok: true });
-    return false;
-  }
-
-  if (action === "GROUNDTRUTH_AUDIT") {
-    (async () => {
-      try {
-        const backendUrl = await getBackendUrl(msg.backendUrl);
-        const payload = msg.payload || {};
-        const res = await fetchWithTimeout(
-          `${backendUrl}/audit`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload),
-          },
-          30000
-        );
-        const json = await safeParseJson(res);
-        const tabMuted = Boolean(
-          sender && sender.tab && sender.tab.mutedInfo && sender.tab.mutedInfo.muted
-        );
-
-        if (res.ok) {
-          const latestAudit = {
-            audit: json,
-            product: payload,
-            tabUrl: (sender && sender.tab && sender.tab.url) || payload.url || "",
-            tabMuted,
-            highlightedCount: 0,
-            timestamp: Date.now(),
-          };
-          chrome.storage.local
-            .set({
-              latestAudit,
-              auditStatus: {
-                state: "done",
-                tabUrl: latestAudit.tabUrl,
-                updatedAt: Date.now(),
-              },
-            })
-            .catch(() => {});
-        }
-
-        sendResponse({
-          ok: res.ok,
-          status: res.status,
-          data: json,
-          audit: res.ok ? json : null,
-          tabMuted,
-          error: res.ok ? "" : String((json && json.detail) || `HTTP ${res.status}`),
-        });
-      } catch (err) {
-        sendResponse({
-          ok: false,
-          status: 0,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    })();
-    return true;
-  }
-
-  if (action === "GROUNDTRUTH_CHAT") {
-    (async () => {
-      try {
-        const backendUrl = await getBackendUrl(msg.backendUrl);
-        const src = msg.payload || msg;
-        const rawPrice = src.price_inr;
-        const parsedPrice =
-          rawPrice !== null &&
-          rawPrice !== undefined &&
-          rawPrice !== "" &&
-          Number.isFinite(Number(rawPrice)) &&
-          Number(rawPrice) > 0
-            ? Number(rawPrice)
-            : null;
-
-        const payload = {
-          url: String(src.url || (sender && sender.tab && sender.tab.url) || ""),
-          product_title: String(src.product_title || ""),
-          bullets: Array.isArray(src.bullets)
-            ? src.bullets.map((b) => String(b)).filter(Boolean).slice(0, 5)
-            : [],
-          price_inr: parsedPrice,
-          user_query: String(src.user_query || ""),
-          distilled_keywords: Array.isArray(src.distilled_keywords)
-            ? src.distilled_keywords.map((k) => String(k)).filter(Boolean)
-            : [],
-          product_category: String(src.product_category || "complex_tech"),
-        };
-
-        const res = await fetchWithTimeout(
-          `${backendUrl}/chat`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload),
-          },
-          15000
-        );
-        const json = await safeParseJson(res);
-        const tabMuted = Boolean(
-          sender && sender.tab && sender.tab.mutedInfo && sender.tab.mutedInfo.muted
-        );
-
-        sendResponse({
-          ok: res.ok,
-          status: res.status,
-          data: json,
-          reply: String((json && json.reply) || ""),
-          used_escalation: Boolean(json && json.used_escalation),
-          tabMuted,
-          error: res.ok ? "" : String((json && json.detail) || `HTTP ${res.status}`),
-        });
-      } catch (err) {
-        sendResponse({
-          ok: false,
-          status: 0,
-          reply: "",
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    })();
-    return true;
-  }
-
-  if (action === "GROUNDTRUTH_AUDIO" || action === "PLAY_AUDIO") {
-    (async () => {
-      try {
-        const backendUrl = await getBackendUrl(msg.backendUrl);
-        const src = msg.payload || msg;
-        const text = String(src.text || "").trim();
-        if (!text) {
-          sendResponse({ ok: false, error: "No text provided for audio synthesis." });
-          return;
-        }
-        const language = String(src.language || "en").trim() || "en";
-
-        const res = await fetchWithTimeout(
-          `${backendUrl}/audio`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ text, language }),
-          },
-          15000
-        );
-
-        if (!res.ok) {
-          const errJson = await safeParseJson(res);
-          sendResponse({
-            ok: false,
-            status: res.status,
-            error: String((errJson && errJson.detail) || `HTTP ${res.status}`),
-          });
-          return;
-        }
-
-        const buffer = await res.arrayBuffer();
-        if (!buffer || buffer.byteLength === 0) {
-          sendResponse({ ok: false, error: "Backend returned an empty audio stream." });
-          return;
-        }
-
-        const mimeType = res.headers.get("content-type") || "audio/mpeg";
-        const audioBase64 = arrayBufferToBase64(buffer);
-        const audioDataUrl = `data:${mimeType};base64,${audioBase64}`;
-
-        sendResponse({
-          ok: true,
-          audioDataUrl,
-          audioBase64,
-          mimeType,
-          data: { audioDataUrl, audioBase64, mimeType },
-        });
-      } catch (err) {
-        sendResponse({
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    })();
-    return true;
-  }
-
-  if (action === "RUN_AUDIT") {
-    (async () => {
-      try {
-        const result = await handleRunAudit(msg);
-        sendResponse({ ok: true, ...result });
-      } catch (err) {
-        sendResponse({
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    })();
-    return true;
-  }
-
-  if (action === "DETECT_PAGE_CONTEXT") {
-    (async () => {
-      try {
-        const data = await handleDetectPageContext();
-        sendResponse({ ok: true, data });
-      } catch (_err) {
-        sendResponse({
-          ok: true,
-          data: { product_category: "complex_tech", tech_subtype: "phone", title: "" },
-        });
-      }
-    })();
-    return true;
-  }
-
-  if (action === "GROUNDTRUTH_DISMISS_ALL") {
-    (async () => {
-      try {
-        let windowId = sender && sender.tab && sender.tab.windowId;
-        if (!windowId && chrome.windows && chrome.windows.getLastFocused) {
-          try {
-            const win = await chrome.windows.getLastFocused();
-            windowId = win && win.id;
-          } catch (_err) {}
-        }
-        if (
-          typeof chrome !== "undefined" &&
-          chrome.sidePanel &&
-          typeof chrome.sidePanel.close === "function" &&
-          windowId
-        ) {
-          chrome.sidePanel.close({ windowId }).catch(() => {});
-        }
-        chrome.runtime
-          .sendMessage({ type: "GROUNDTRUTH_CLOSE_SIDEPANEL" })
-          .catch(() => {});
-        sendResponse({ ok: true });
-      } catch (err) {
-        sendResponse({ ok: false, error: String(err) });
-      }
-    })();
-    return true;
-  }
-
-  if (action === "GROUNDTRUTH_RESTORE_BAR" || action === "GROUNDTRUTH_HIDE_BAR") {
-    (async () => {
-      try {
-        const tabs = await chrome.tabs.query({
-          active: true,
-          lastFocusedWindow: true,
-        });
-        const activeTab = tabs[0];
-        if (
-          !activeTab ||
-          typeof activeTab.id !== "number" ||
-          !isSupportedPageUrl(activeTab.url)
-        ) {
-          sendResponse({ ok: false, error: "No supported active product tab." });
-          return;
-        }
-        const res = await sendTabMessageWithInjection(activeTab.id, {
-          type: action,
-        });
-        sendResponse(res || { ok: true });
-      } catch (err) {
-        sendResponse({
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    })();
-    return true;
-  }
-
-  if (action === "GROUNDTRUTH_OPEN_MIC_PERMISSION") {
-    (async () => {
-      try {
-        await chrome.tabs.create({ url: chrome.runtime.getURL("permission.html") });
-        sendResponse({ ok: true });
-      } catch (err) {
-        sendResponse({
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    })();
-    return true;
-  }
-
-  return false;
-});

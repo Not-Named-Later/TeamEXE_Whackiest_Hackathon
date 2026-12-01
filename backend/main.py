@@ -1,10 +1,13 @@
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import re
+import time
 import traceback
-from urllib.parse import urlparse
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 from fastapi import FastAPI, HTTPException, Response
@@ -12,22 +15,27 @@ from fastapi.middleware.cors import CORSMiddleware
 
 try:
     from backend.analyzer import (
+        DEFAULT_ELEVENLABS_VOICE_ID,
         answer_followup_chat,
         generate_voice_audio,
         synthesize_audit,
     )
     from backend.filter import (
-        clean_and_score_evidence,
         evaluate_seller_safety,
+        prefilter_community_evidence,
+        score_and_finalize_evidence,
         select_and_rank_store_reviews,
     )
     from backend.retriever import (
+        _ddgs_search_safe,
         _exa_lite_search,
+        detect_product_category,
+        enrich_reddit_authors,
         extract_product_tokens,
         extract_search_query,
-        fetch_counterpart_store_reviews,
+        fetch_cross_store_bundle,
         fetch_multi_forum_evidence,
-        fetch_trusted_store_prices,
+        fetch_page_jsonld_backfill,
     )
     from backend.schemas import (
         AudioRequest,
@@ -38,22 +46,27 @@ try:
     )
 except ImportError:
     from analyzer import (
+        DEFAULT_ELEVENLABS_VOICE_ID,
         answer_followup_chat,
         generate_voice_audio,
         synthesize_audit,
     )
     from filter import (
-        clean_and_score_evidence,
         evaluate_seller_safety,
+        prefilter_community_evidence,
+        score_and_finalize_evidence,
         select_and_rank_store_reviews,
     )
     from retriever import (
+        _ddgs_search_safe,
         _exa_lite_search,
+        detect_product_category,
+        enrich_reddit_authors,
         extract_product_tokens,
         extract_search_query,
-        fetch_counterpart_store_reviews,
+        fetch_cross_store_bundle,
         fetch_multi_forum_evidence,
-        fetch_trusted_store_prices,
+        fetch_page_jsonld_backfill,
     )
     from schemas import (
         AudioRequest,
@@ -65,7 +78,7 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="GroundTruth API")
+app = FastAPI(title="GroundTruth API v2")
 
 app.add_middleware(
     CORSMiddleware,
@@ -75,83 +88,249 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-AUDIT_CACHE: dict[tuple[str, tuple[str, ...], str], AuditResponse] = {}
+# =========================================================================
+# 24-Hour Canonical Product-ID Disk Cache (0 LLM calls on repeat visits)
+# =========================================================================
+_CACHE_FILE = Path(__file__).resolve().parent / ".audit_cache.json"
+_CACHE_TTL_SECONDS = 86400.0  # 24 hours
+_CACHE_MAX_ENTRIES = 100
+
+_AMAZON_ASIN_RE = re.compile(r"/(?:dp|gp/product|gp/aw/d)/([A-Z0-9]{10})", re.IGNORECASE)
+_FLIPKART_ITM_RE = re.compile(r"/p/(itm[a-z0-9]+)", re.IGNORECASE)
+
+# Maps string cache_key -> (timestamp, AuditResponse)
+AUDIT_CACHE: dict[str, tuple[float, AuditResponse]] = {}
 
 
-def _normalize_url(url: str) -> str:
-    return url.strip().rstrip("/").lower()
+def _canonicalize_url(url: str) -> str:
+    """Canonicalize product URLs by Amazon ASIN, Flipkart PID/ITM, or clean host+path."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+        host = (parsed.netloc or "").lower().strip()
+        if host.startswith("www."):
+            host = host[4:]
+        path = parsed.path or ""
+
+        if "amazon." in host:
+            m = _AMAZON_ASIN_RE.search(path)
+            if m:
+                return f"amazon:{m.group(1).lower()}"
+
+        if "flipkart." in host:
+            qs = parse_qs(parsed.query)
+            pid = (qs.get("pid") or [""])[0].strip().lower()
+            if pid:
+                return f"flipkart:{pid}"
+            m = _FLIPKART_ITM_RE.search(path)
+            if m:
+                return f"flipkart:{m.group(1).lower()}"
+
+        clean_path = path.rstrip("/").lower()
+        return f"{host}{clean_path}" if host else raw.rstrip("/").lower()
+    except Exception:
+        return raw.rstrip("/").lower()
+
+
+def _make_cache_key(url: str, priorities: list[str], specific_query: str) -> str:
+    canon = _canonicalize_url(url)
+    prio_sig = ",".join(sorted(p.lower() for p in priorities))
+    q_sig = (specific_query or "").strip().lower()
+    return f"v5|{canon}|{prio_sig}|{q_sig}"
+
+
+def _load_disk_cache() -> None:
+    if not _CACHE_FILE.exists():
+        return
+    now = time.time()
+    try:
+        raw = json.loads(_CACHE_FILE.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return
+        for key, entry in raw.items():
+            if not isinstance(entry, dict):
+                continue
+            ts = float(entry.get("ts") or 0.0)
+            if (now - ts) > _CACHE_TTL_SECONDS:
+                continue
+            data = entry.get("audit")
+            if isinstance(data, dict):
+                try:
+                    AUDIT_CACHE[key] = (ts, AuditResponse.model_validate(data))
+                except Exception:
+                    continue
+    except Exception as exc:
+        logger.warning("Could not load disk audit cache: %s", exc)
+
+
+def _save_disk_cache() -> None:
+    now = time.time()
+    # Prune expired entries & enforce max size
+    valid_items = [
+        (k, ts, resp)
+        for k, (ts, resp) in AUDIT_CACHE.items()
+        if (now - ts) <= _CACHE_TTL_SECONDS
+    ]
+    valid_items.sort(key=lambda x: x[1], reverse=True)
+    valid_items = valid_items[:_CACHE_MAX_ENTRIES]
+
+    AUDIT_CACHE.clear()
+    serializable: dict[str, dict[str, object]] = {}
+    for k, ts, resp in valid_items:
+        AUDIT_CACHE[k] = (ts, resp)
+        serializable[k] = {"ts": ts, "audit": resp.model_dump()}
+
+    try:
+        _CACHE_FILE.write_text(
+            json.dumps(serializable, ensure_ascii=False), encoding="utf-8"
+        )
+    except Exception as exc:
+        logger.warning("Could not persist disk audit cache: %s", exc)
+
+
+_load_disk_cache()
 
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "service": "groundtruth-backend"}
+    return {"status": "ok", "service": "groundtruth-backend-v2"}
 
 
 @app.post("/audit", response_model=AuditResponse)
 async def audit_product(req: AuditRequest) -> AuditResponse:
-    priorities = [p.strip() for p in req.user_priorities if p and p.strip()]
+    resolved_category = detect_product_category(req.title, req.bullets, req.url)
+    effective_req = req.model_copy(update={"product_category": resolved_category})
+
+    priorities = [p.strip() for p in effective_req.user_priorities if p and p.strip()]
     if (
         not priorities
-        and req.product_category != "simple_goods"
-        and req.user_priority.strip()
+        and resolved_category not in {"general_goods", "simple_goods"}
+        and effective_req.user_priority.strip()
     ):
-        priorities = [req.user_priority.strip()]
+        priorities = [effective_req.user_priority.strip()]
 
-    cache_key = (
-        _normalize_url(req.url),
-        tuple(sorted(p.lower() for p in priorities)),
-        (req.specific_query or "").strip().lower(),
-    )
-    if cache_key in AUDIT_CACHE:
-        return AUDIT_CACHE[cache_key].model_copy(update={"cached": True})
+    cache_key = _make_cache_key(effective_req.url, priorities, effective_req.specific_query)
+    cached_entry = AUDIT_CACHE.get(cache_key)
+    if cached_entry and (time.time() - cached_entry[0]) <= _CACHE_TTL_SECONDS:
+        return cached_entry[1].model_copy(update={"cached": True})
 
     clean_product_name, pre_core_tokens, pre_variant_tokens = extract_product_tokens(
-        req.title
+        effective_req.title
     )
-    current_host = urlparse(req.url or "").netloc.lower().strip()
 
-    evidence_bundle, trusted_store_prices, counterpart_reviews = await asyncio.gather(
+    # Step 1: Parallel retrieval — Reddit/Forums + Cross-Store + SSR JSON-LD backfill if SPA missed page fields
+    needs_page_backfill = bool(
+        effective_req.url.startswith("http")
+        and (
+            effective_req.page_rating is None
+            or effective_req.price_inr is None
+            or not effective_req.page_reviews
+            or not effective_req.return_policy
+            or not effective_req.bullets
+        )
+    )
+
+    async def _noop_backfill() -> dict[str, object]:
+        return {}
+
+    evidence_bundle, cross_store_bundle, page_backfill = await asyncio.gather(
         fetch_multi_forum_evidence(
-            req.title,
-            req.bullets,
-            user_priority=req.user_priority,
+            effective_req.title,
+            effective_req.bullets,
+            user_priority=effective_req.user_priority,
             user_priorities=priorities,
-            product_category=req.product_category,
-            specific_query=req.specific_query,
+            product_category=resolved_category,
+            specific_query=effective_req.specific_query,
         ),
-        fetch_trusted_store_prices(
+        fetch_cross_store_bundle(
             clean_product_name,
-            req.product_category,
-            current_host=current_host,
-        ),
-        fetch_counterpart_store_reviews(
-            clean_product_name,
-            pre_variant_tokens,
-            current_url=req.url,
+            product_category=resolved_category,
+            current_url=effective_req.url,
             core_tokens=pre_core_tokens,
+            variant_tokens=pre_variant_tokens,
         ),
+        fetch_page_jsonld_backfill(effective_req.url) if needs_page_backfill else _noop_backfill(),
     )
     raw_evidence, core_tokens, variant_tokens, explicit_claims = evidence_bundle
-    clean_evidence, telemetry, source_breakdown = clean_and_score_evidence(
+    trusted_store_prices, counterpart_reviews = cross_store_bundle
+
+    # Merge any missing on-page price/rating/return_policy/bullets/reviews from SSR JSON-LD
+    if isinstance(page_backfill, dict) and page_backfill:
+        updates: dict[str, object] = {}
+        if effective_req.page_rating is None and isinstance(page_backfill.get("rating"), (int, float)):
+            updates["page_rating"] = float(page_backfill["rating"])
+        if effective_req.page_review_count is None and isinstance(page_backfill.get("review_count"), int):
+            updates["page_review_count"] = int(page_backfill["review_count"])
+        if effective_req.price_inr is None and isinstance(page_backfill.get("price_inr"), (int, float)):
+            updates["price_inr"] = float(page_backfill["price_inr"])
+        if not effective_req.return_policy and page_backfill.get("return_policy"):
+            updates["return_policy"] = str(page_backfill["return_policy"])
+        if not effective_req.seller_name and page_backfill.get("seller_name"):
+            updates["seller_name"] = str(page_backfill["seller_name"])
+        if not effective_req.description and page_backfill.get("description"):
+            updates["description"] = str(page_backfill["description"])
+        if not effective_req.page_reviews and isinstance(page_backfill.get("reviews"), list):
+            updates["page_reviews"] = list(page_backfill["reviews"])
+        if not effective_req.bullets and page_backfill.get("description"):
+            desc_s = str(page_backfill["description"])
+            m_inc = re.search(
+                r"(?:features\s+and\s+specifications\s+include|highlights?\s*[:\-])\s*([^.]+)",
+                desc_s,
+                re.IGNORECASE,
+            )
+            if m_inc:
+                parts = [
+                    p.strip()
+                    for p in re.split(r",|\band\b", m_inc.group(1), flags=re.IGNORECASE)
+                    if 6 <= len(p.strip()) <= 120
+                ]
+                if parts:
+                    updates["bullets"] = parts[:8]
+        if updates:
+            effective_req = effective_req.model_copy(update=updates)
+
+    # Step 2: Two-stage authenticity funnel
+    prefiltered_candidates, scanned_count = prefilter_community_evidence(
         raw_evidence,
-        core_tokens,
-        variant_tokens,
-        user_priority=req.user_priority,
+        core_tokens=core_tokens,
+        variant_tokens=variant_tokens,
+        user_priority=effective_req.user_priority,
         user_priorities=priorities,
-        specific_query=req.specific_query,
+        specific_query=effective_req.specific_query,
     )
+    enriched_candidates, authors_checked = await enrich_reddit_authors(
+        prefiltered_candidates, max_authors=6
+    )
+    clean_evidence, telemetry, source_breakdown = score_and_finalize_evidence(
+        enriched_candidates,
+        scanned=scanned_count,
+        authors_checked=authors_checked,
+    )
+
+    # Step 3: Rank on-page + counterpart store reviews with sequential [S#] IDs
     selected_store_reviews = select_and_rank_store_reviews(
-        req.page_reviews,
+        effective_req.page_reviews,
         counterpart_reviews,
-        current_url=req.url,
+        current_url=effective_req.url,
         user_priorities=priorities,
-        specific_query=req.specific_query,
+        specific_query=effective_req.specific_query,
+        start_source_num=len(clean_evidence) + 1,
     )
-    seller_safety = evaluate_seller_safety(req.seller_name, req.return_policy)
+
+    # Step 4: Seller reliability evaluation
+    seller_safety = evaluate_seller_safety(
+        effective_req.seller_name,
+        effective_req.return_policy,
+        seller_rating=effective_req.seller_rating,
+        seller_badges=effective_req.seller_badges,
+        current_url=effective_req.url,
+    )
 
     try:
         response = await synthesize_audit(
-            req=req,
+            req=effective_req,
             evidence=clean_evidence,
             telemetry=telemetry,
             seller_safety=seller_safety,
@@ -161,69 +340,24 @@ async def audit_product(req: AuditRequest) -> AuditResponse:
             store_reviews=selected_store_reviews,
         )
     except Exception as exc:
-        logger.exception("Audit synthesis failed for %s", req.url)
+        logger.exception("Audit synthesis failed for %s", effective_req.url)
         raise HTTPException(
             status_code=502,
             detail=f"Audit synthesis failed: {exc}",
         ) from exc
 
-    AUDIT_CACHE[cache_key] = response
+    if not getattr(response, "_is_fallback", False):
+        AUDIT_CACHE[cache_key] = (time.time(), response)
+        _save_disk_cache()
     return response
 
 
 _CHAT_STOPWORDS = {
-    "a",
-    "an",
-    "and",
-    "are",
-    "about",
-    "any",
-    "can",
-    "could",
-    "did",
-    "do",
-    "does",
-    "for",
-    "good",
-    "has",
-    "have",
-    "hey",
-    "hi",
-    "how",
-    "i",
-    "in",
-    "is",
-    "it",
-    "its",
-    "just",
-    "know",
-    "like",
-    "me",
-    "my",
-    "of",
-    "on",
-    "or",
-    "please",
-    "product",
-    "really",
-    "should",
-    "tell",
-    "that",
-    "the",
-    "there",
-    "this",
-    "to",
-    "was",
-    "what",
-    "when",
-    "where",
-    "which",
-    "who",
-    "why",
-    "will",
-    "with",
-    "would",
-    "you",
+    "a", "an", "and", "are", "about", "any", "can", "could", "did", "do", "does",
+    "for", "good", "has", "have", "hey", "hi", "how", "i", "in", "is", "it", "its",
+    "just", "know", "like", "me", "my", "of", "on", "or", "please", "product",
+    "really", "should", "tell", "that", "the", "there", "this", "to", "was", "what",
+    "when", "where", "which", "who", "why", "will", "with", "would", "you",
 }
 
 
@@ -231,7 +365,6 @@ def _distill_chat_keywords(user_query: str, provided: list[str]) -> list[str]:
     cleaned = [k.strip().lower() for k in (provided or []) if k and k.strip()]
     if cleaned:
         return list(dict.fromkeys(cleaned))[:6]
-
     tokens = re.findall(r"[a-z0-9][a-z0-9+-]*", (user_query or "").lower())
     keywords: list[str] = []
     for tok in tokens:
@@ -243,14 +376,16 @@ def _distill_chat_keywords(user_query: str, provided: list[str]) -> list[str]:
 
 
 def _lookup_cached_audit_by_url(url: str) -> AuditResponse | None:
-    norm_url = _normalize_url(url)
-    if not norm_url:
+    canon = _canonicalize_url(url)
+    if not canon:
         return None
+    best_ts = -1.0
     matched: AuditResponse | None = None
-    for key, value in AUDIT_CACHE.items():
-        if isinstance(key, tuple) and key and key[0] == norm_url:
-            matched = value
-        elif isinstance(key, str) and key == norm_url:
+    for key, (ts, value) in AUDIT_CACHE.items():
+        parts = key.split("|")
+        key_canon = parts[1] if len(parts) >= 2 and parts[0].startswith("v") else parts[0]
+        if key_canon == canon and ts > best_ts:
+            best_ts = ts
             matched = value
     return matched
 
@@ -263,24 +398,15 @@ def _keywords_covered_by_cache(
         return False
     if not keywords:
         return True
-
     digest_parts = [
-        cached_audit.verdict,
         cached_audit.verdict_headline,
         cached_audit.claims_summary,
         cached_audit.live_briefing,
-        cached_audit.audio_summary,
-        cached_audit.seller_safety.seller_name,
-        " ".join(cached_audit.seller_safety.warnings),
-        " ".join(cached_audit.failure_radar),
-        " ".join(cached_audit.unboxing_checklist),
-        " ".join(
-            f"{m.exact_page_text} {m.reality_note}" for m in cached_audit.claim_markers
-        ),
-        " ".join(
-            f"{a.product_name} {a.why_community_prefers_it}"
-            for a in cached_audit.alternatives
-        ),
+        " ".join(f"{p.title} {p.detail}" for p in cached_audit.pros),
+        " ".join(f"{c.title} {c.detail}" for c in cached_audit.cons),
+        " ".join(f"{m.exact_page_text} {m.reality_note}" for m in cached_audit.claim_markers),
+        " ".join(f"{a.product_name} {a.why_community_prefers_it}" for a in cached_audit.alternatives),
+        " ".join(f"{s.title} {s.excerpt}" for s in cached_audit.verified_sources),
     ]
     digest_lower = " ".join(digest_parts).lower()
     return any(kw in digest_lower for kw in keywords)
@@ -295,52 +421,43 @@ async def _fetch_chat_escalation_snippets(
     if not query:
         return []
 
-    # Try ultra-compact Exa lite search first (num_results=3, max_characters=220, 4s timeout)
-    try:
-        async with httpx.AsyncClient(
-            headers={"User-Agent": "GroundTruth-Hackathon/1.0"},
-            timeout=httpx.Timeout(4.0),
-        ) as client:
-            exa_items = await asyncio.wait_for(
-                _exa_lite_search(client, query, num_results=3, max_characters=220),
-                timeout=4.0,
-            )
-            if exa_items:
-                return [
-                    re.sub(r"\s+", " ", str(it.get("text") or "").strip())[:220]
-                    for it in exa_items[:3]
-                    if str(it.get("text") or "").strip()
-                ]
-    except Exception as exc:
-        logger.warning("Chat Exa escalation skipped/failed: %s", exc)
+    if os.getenv("EXA_API_KEY", "").strip():
+        try:
+            async with httpx.AsyncClient(
+                headers={"User-Agent": "GroundTruth-ConsumerAudit/2.0"},
+                timeout=httpx.Timeout(3.5),
+            ) as client:
+                exa_items = await asyncio.wait_for(
+                    _exa_lite_search(client, query, num_results=3, max_characters=240),
+                    timeout=3.5,
+                )
+                if exa_items:
+                    return [
+                        re.sub(r"\s+", " ", str(it.get("text") or "").strip())[:240]
+                        for it in exa_items[:3]
+                        if str(it.get("text") or "").strip()
+                    ]
+        except Exception:
+            pass
 
-    # Optional ddgs fallback if installed in environment (4s timeout)
-    try:
-        from ddgs import DDGS  # type: ignore[import-not-found]
-
-        def _run_ddgs() -> list[str]:
-            out: list[str] = []
-            with DDGS() as ddgs:
-                for row in ddgs.text(query, max_results=3):
-                    snippet = re.sub(
-                        r"\s+",
-                        " ",
-                        f"{row.get('title', '')}: {row.get('body', '')}".strip(": "),
-                    )[:220]
-                    if snippet:
-                        out.append(snippet)
-            return out
-
-        return await asyncio.wait_for(asyncio.to_thread(_run_ddgs), timeout=4.0)
-    except Exception:
-        return []
+    ddgs_rows = await _ddgs_search_safe(query, max_results=3)
+    out: list[str] = []
+    for row in ddgs_rows:
+        snippet = re.sub(
+            r"\s+",
+            " ",
+            f"{row.get('title', '')}: {row.get('body', '')}".strip(": "),
+        )[:240]
+        if snippet:
+            out.append(snippet)
+    return out
 
 
 @app.post("/chat", response_model=ChatResponse)
 async def followup_chat(req: ChatRequest) -> ChatResponse:
     if not (req.user_query or "").strip():
         return ChatResponse(
-            reply="Please ask a question about this product's battery, reliability, specs, or alternatives.",
+            reply="Ask any question about this product's pros, complaints, reliability, cross-store prices, or alternatives.",
             used_escalation=False,
         )
 
@@ -348,7 +465,15 @@ async def followup_chat(req: ChatRequest) -> ChatResponse:
     used_escalation = False
     try:
         keywords = _distill_chat_keywords(req.user_query, req.distilled_keywords)
-        normalized_req = req.model_copy(update={"distilled_keywords": keywords})
+        resolved_chat_cat = detect_product_category(
+            req.product_title, req.bullets, req.url
+        )
+        normalized_req = req.model_copy(
+            update={
+                "distilled_keywords": keywords,
+                "product_category": resolved_chat_cat,
+            }
+        )
         cached_audit = _lookup_cached_audit_by_url(req.url)
 
         extra_snippets: list[str] = []
@@ -360,42 +485,32 @@ async def followup_chat(req: ChatRequest) -> ChatResponse:
                     timeout=4.0,
                 )
             except Exception:
-                traceback.print_exc()
                 extra_snippets = []
 
-        reply = (
-            await answer_followup_chat(normalized_req, cached_audit, extra_snippets)
-        ).strip()
-        if not reply:
-            reply = (
-                (cached_audit.live_briefing or cached_audit.verdict_headline)
-                if cached_audit is not None
-                else (
-                    req.bullets[0][:180]
-                    if req.bullets
-                    else "Check the listing specs and Claims tab for key details."
-                )
-            )
-        return ChatResponse(reply=reply, used_escalation=used_escalation)
+        reply, citations = await answer_followup_chat(
+            normalized_req, cached_audit, extra_snippets
+        )
+        reply = reply.strip() or (
+            cached_audit.live_briefing
+            if cached_audit is not None
+            else "Run an audit on this product to inspect scraped owner reviews."
+        )
+        return ChatResponse(
+            reply=reply,
+            used_escalation=used_escalation,
+            citations=citations,
+        )
     except Exception:
         traceback.print_exc()
         fallback = (
-            (cached_audit.live_briefing or cached_audit.claims_summary or cached_audit.verdict_headline)
+            (cached_audit.live_briefing or cached_audit.verdict_headline)
             if cached_audit is not None
-            else (
-                req.bullets[0][:180]
-                if req.bullets
-                else "I couldn't reach live data just now — check the Claims and Ownership tabs for key risks."
-            )
+            else "I couldn't reach live data right now — check the Overview and Sources tabs."
         )
-        return ChatResponse(
-            reply=(fallback or "Check the Claims and Ownership tabs for key details.")[:180],
-            used_escalation=used_escalation,
-        )
+        return ChatResponse(reply=fallback[:260], used_escalation=used_escalation)
 
 
 AUDIO_CACHE: dict[str, bytes] = {}
-DEFAULT_VOICE_ID = "9BWtsMINqrJLrRacOk9x"
 
 
 @app.post("/audio")
@@ -403,11 +518,23 @@ async def generate_audio(req: AudioRequest) -> Response:
     if not req.text.strip():
         raise HTTPException(status_code=400, detail="Audio text must not be empty.")
 
-    voice_id = os.getenv("ELEVENLABS_VOICE_ID", DEFAULT_VOICE_ID).strip() or DEFAULT_VOICE_ID
+    voice_id = (
+        os.getenv("ELEVENLABS_VOICE_ID", DEFAULT_ELEVENLABS_VOICE_ID).strip()
+        or DEFAULT_ELEVENLABS_VOICE_ID
+    )
     cache_key = hashlib.sha256(f"{voice_id}:{req.text}".encode("utf-8")).hexdigest()
 
+    cors_headers = {
+        "Access-Control-Allow-Origin": "*",
+        "Cache-Control": "no-store",
+    }
+
     if cache_key in AUDIO_CACHE:
-        return Response(content=AUDIO_CACHE[cache_key], media_type="audio/mpeg")
+        return Response(
+            content=AUDIO_CACHE[cache_key],
+            media_type="audio/mpeg",
+            headers=cors_headers,
+        )
 
     try:
         audio_bytes = await generate_voice_audio(req.text, req.language)
@@ -415,8 +542,12 @@ async def generate_audio(req: AudioRequest) -> Response:
         logger.exception("ElevenLabs audio synthesis failed")
         raise HTTPException(
             status_code=502,
-            detail=f"Audio generation failed: {exc}",
+            detail=f"ElevenLabs audio generation failed: {exc}",
         ) from exc
 
     AUDIO_CACHE[cache_key] = audio_bytes
-    return Response(content=audio_bytes, media_type="audio/mpeg")
+    return Response(
+        content=audio_bytes,
+        media_type="audio/mpeg",
+        headers=cors_headers,
+    )

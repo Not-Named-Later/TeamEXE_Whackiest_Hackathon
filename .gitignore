@@ -4,3 +4,4 @@ backend/.env
 backend/.venv/
 __pycache__/
 *.pyc
+backend/.audit_cache.json

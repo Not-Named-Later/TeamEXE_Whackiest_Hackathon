@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "GroundTruth",
-  "version": "1.0.0",
-  "description": "Audit e-commerce product claims against verified owner discussions with a live voice copilot.",
+  "version": "2.0.0",
+  "description": "Audit product claims against authentic Reddit, forum, and cross-store buyer reviews with clickable sources and on-demand voice Q&A.",
   "permissions": [
     "sidePanel",
     "activeTab",
@@ -28,10 +28,15 @@
         "*://*.amazon.in/*",
         "*://*.amazon.com/*",
         "*://*.flipkart.com/*",
+        "*://*.myntra.com/*",
+        "*://*.nykaa.com/*",
+        "*://*.croma.com/*",
+        "*://*.reliancedigital.in/*",
         "*://127.0.0.1/*",
         "*://localhost/*"
       ],
       "js": [
+        "voice_live.js",
         "content.js"
       ],
       "run_at": "document_idle"

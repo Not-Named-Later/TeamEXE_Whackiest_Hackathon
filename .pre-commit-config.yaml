@@ -1,0 +1,19 @@
+default_stages: [pre-commit]
+repos:
+  - repo: local
+    hooks:
+      - id: whackiest-pre-commit
+        name: wHACKiest Staged Diff Classifier
+        entry: python -m whackiest.cli hook-pre-commit
+        language: system
+        stages: [pre-commit]
+        pass_filenames: false
+        always_run: true
+
+      - id: whackiest-prepare-commit-msg
+        name: wHACKiest Commit Review & Formatter
+        entry: python -m whackiest.cli hook-prepare-commit-msg
+        language: system
+        stages: [prepare-commit-msg]
+        pass_filenames: true
+        always_run: true
