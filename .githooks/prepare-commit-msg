@@ -1,0 +1,3 @@
+#!/bin/sh
+# Suggests a wHACKiest commit message; git then opens your editor so you can review/edit/approve.
+python3 scripts/commit_classifier.py "$@" || true

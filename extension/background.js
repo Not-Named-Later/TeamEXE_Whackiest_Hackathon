@@ -104,13 +104,17 @@ async function sendTabMessageWithInjection(tabId, payload) {
 
 function arrayBufferToBase64(buffer) {
   const bytes = new Uint8Array(buffer);
-  const chunkSize = 0x8000;
-  let binary = "";
+  const chunkSize = 4096;
+  const chunks = [];
   for (let i = 0; i < bytes.length; i += chunkSize) {
-    const chunk = bytes.subarray(i, i + chunkSize);
-    binary += String.fromCharCode.apply(null, chunk);
+    const end = Math.min(i + chunkSize, bytes.length);
+    let part = "";
+    for (let j = i; j < end; j += 1) {
+      part += String.fromCharCode(bytes[j]);
+    }
+    chunks.push(part);
   }
-  return btoa(binary);
+  return btoa(chunks.join(""));
 }
 
 async function handleRunAudit(msg) {
@@ -313,17 +317,17 @@ async function handleDetectPageContext() {
 
 // Strictly synchronous (NON-async) message listener so Chrome keeps async channels open reliably.
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  const action = msg && (msg.type || msg.action);
-  if (!action || typeof action !== "string") {
+  const type = msg?.type || msg?.action;
+  if (!type || typeof type !== "string") {
     return false;
   }
 
-  if (action === "GROUNDTRUTH_PING") {
+  if (type === "GROUNDTRUTH_PING") {
     sendResponse({ ok: true });
     return false;
   }
 
-  if (action === "GROUNDTRUTH_AUDIT") {
+  if (type === "GROUNDTRUTH_AUDIT") {
     (async () => {
       try {
         const backendUrl = await getBackendUrl(msg.backendUrl);
@@ -382,7 +386,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
-  if (action === "GROUNDTRUTH_CHAT") {
+  if (type === "GROUNDTRUTH_CHAT") {
     (async () => {
       try {
         const backendUrl = await getBackendUrl(msg.backendUrl);
@@ -446,7 +450,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
-  if (action === "GROUNDTRUTH_AUDIO" || action === "PLAY_AUDIO") {
+  if (type === "GROUNDTRUTH_AUDIO" || type === "PLAY_AUDIO") {
     (async () => {
       try {
         const backendUrl = await getBackendUrl(msg.backendUrl);
@@ -484,7 +488,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return;
         }
 
-        const mimeType = res.headers.get("content-type") || "audio/mpeg";
+        const rawMime = (res.headers.get("content-type") || "audio/mpeg")
+          .split(";")[0]
+          .trim();
+        const mimeType = rawMime.startsWith("audio/") ? rawMime : "audio/mpeg";
         const audioBase64 = arrayBufferToBase64(buffer);
         const audioDataUrl = `data:${mimeType};base64,${audioBase64}`;
 
@@ -505,7 +512,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
-  if (action === "RUN_AUDIT") {
+  if (type === "RUN_AUDIT") {
     (async () => {
       try {
         const result = await handleRunAudit(msg);
@@ -520,7 +527,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
-  if (action === "DETECT_PAGE_CONTEXT") {
+  if (type === "DETECT_PAGE_CONTEXT") {
     (async () => {
       try {
         const data = await handleDetectPageContext();
@@ -535,7 +542,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
-  if (action === "GROUNDTRUTH_DISMISS_ALL") {
+  if (type === "GROUNDTRUTH_DISMISS_ALL") {
     (async () => {
       try {
         let windowId = sender && sender.tab && sender.tab.windowId;
@@ -545,14 +552,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             windowId = win && win.id;
           } catch (_err) {}
         }
-        if (
-          typeof chrome !== "undefined" &&
-          chrome.sidePanel &&
-          typeof chrome.sidePanel.close === "function" &&
-          windowId
-        ) {
-          chrome.sidePanel.close({ windowId }).catch(() => {});
-        }
+        try {
+          if (
+            typeof chrome !== "undefined" &&
+            chrome.sidePanel &&
+            typeof chrome.sidePanel.close === "function" &&
+            windowId
+          ) {
+            chrome.sidePanel.close({ windowId }).catch(() => {});
+          }
+        } catch (_sideErr) {}
         chrome.runtime
           .sendMessage({ type: "GROUNDTRUTH_CLOSE_SIDEPANEL" })
           .catch(() => {});
@@ -564,7 +573,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
-  if (action === "GROUNDTRUTH_RESTORE_BAR" || action === "GROUNDTRUTH_HIDE_BAR") {
+  if (type === "GROUNDTRUTH_RESTORE_BAR" || type === "GROUNDTRUTH_HIDE_BAR") {
     (async () => {
       try {
         const tabs = await chrome.tabs.query({
@@ -581,7 +590,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return;
         }
         const res = await sendTabMessageWithInjection(activeTab.id, {
-          type: action,
+          type,
         });
         sendResponse(res || { ok: true });
       } catch (err) {
@@ -594,7 +603,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
-  if (action === "GROUNDTRUTH_OPEN_MIC_PERMISSION") {
+  if (type === "GROUNDTRUTH_OPEN_MIC_PERMISSION") {
     (async () => {
       try {
         await chrome.tabs.create({ url: chrome.runtime.getURL("permission.html") });

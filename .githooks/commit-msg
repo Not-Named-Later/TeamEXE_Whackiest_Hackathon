@@ -1,0 +1,8 @@
+#!/bin/sh
+# Rejects messages that don't follow "<prefix>: <description>"
+first=$(grep -v '^#' "$1" | sed '/^[[:space:]]*$/d' | head -n1)
+echo "$first" | grep -Eq '^(whack|unbreak|polish|brainwave|experiment|blueprint|scribble|tune|checkpoint): .+' || {
+  echo "✗ Commit message must look like '<prefix>: <description>'"
+  echo "  Prefixes: whack unbreak polish brainwave experiment blueprint scribble tune checkpoint"
+  exit 1
+}

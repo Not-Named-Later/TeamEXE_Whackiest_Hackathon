@@ -372,21 +372,23 @@ body {
   color: #fca5a5;
 }
 
-.tap-play-btn {
+.play-audio-btn {
   border: 1px solid rgba(96, 165, 250, 0.6);
-  background: rgba(37, 99, 235, 0.25);
-  color: #bfdbfe;
-  border-radius: 999px;
-  padding: 3px 9px;
-  font-size: 11px;
+  background: rgba(37, 99, 235, 0.28);
+  color: #dbeafe;
+  border-radius: 9px;
+  padding: 5px 10px;
+  font-size: 11.5px;
   font-weight: 700;
   cursor: pointer;
-  animation: soft-pulse 1.6s infinite;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
-@keyframes soft-pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.6; }
+.play-audio-btn:hover {
+  background: rgba(37, 99, 235, 0.45);
+  border-color: rgba(147, 197, 253, 0.85);
+  color: #ffffff;
 }
 
 .verdict-headline {

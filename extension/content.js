@@ -613,7 +613,8 @@
   }
 
   function base64ToBlobUrl(base64, mimeType) {
-    const binary = atob(base64);
+    const cleaned = String(base64 || "").replace(/^data:[^;]+;base64,/i, "");
+    const binary = atob(cleaned);
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i += 1) {
       bytes[i] = binary.charCodeAt(i);
@@ -670,14 +671,14 @@
     refs: {},
     product: null,
     audit: null,
+    currentText: "",
     isMuted: false,
     tabMuted: false,
     isLightTheme: false,
     isListening: false,
     recognition: null,
-    audioEl: new Audio(),
+    audioEl: null,
     audioObjectUrl: null,
-    pendingAutoplayText: "",
     activeTab: "picks",
     drawerOpen: false,
     minimized: false,
@@ -732,7 +733,9 @@
     copilotState.minimized = false;
 
     if (notifyBackground) {
-      chrome.runtime.sendMessage({ type: "GROUNDTRUTH_DISMISS_ALL" }).catch(() => {});
+      sendRuntimeMessage({ type: "GROUNDTRUTH_DISMISS_ALL" }, { retryOnce: false }).catch(
+        () => {}
+      );
     }
   }
 
@@ -758,10 +761,14 @@
       try {
         copilotState.audioEl.pause();
         copilotState.audioEl.currentTime = 0;
+        copilotState.audioEl.src = "";
       } catch (_err) {}
+      copilotState.audioEl = null;
     }
     if (copilotState.audioObjectUrl) {
-      URL.revokeObjectURL(copilotState.audioObjectUrl);
+      try {
+        URL.revokeObjectURL(copilotState.audioObjectUrl);
+      } catch (_err) {}
       copilotState.audioObjectUrl = null;
     }
     if ("speechSynthesis" in window) {
@@ -769,21 +776,17 @@
         window.speechSynthesis.cancel();
       } catch (_err) {}
     }
-    hideTapToPlay();
   }
 
-  function showTapToPlay(text) {
-    copilotState.pendingAutoplayText = text;
-    if (copilotState.refs.tapPlayBtn) {
-      copilotState.refs.tapPlayBtn.classList.remove("hidden");
-    }
-  }
-
-  function hideTapToPlay() {
-    copilotState.pendingAutoplayText = "";
-    if (copilotState.refs.tapPlayBtn) {
-      copilotState.refs.tapPlayBtn.classList.add("hidden");
-    }
+  function speakWithSpeechSynthesis(cleanText) {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    try {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(cleanText);
+      utter.lang = "en-IN";
+      utter.rate = 1.05;
+      window.speechSynthesis.speak(utter);
+    } catch (_ttsErr) {}
   }
 
   function updateThemeUI() {
@@ -804,7 +807,7 @@
   function updateMuteButtonUI() {
     const btn = copilotState.refs.muteBtn;
     if (!btn) return;
-    btn.textContent = copilotState.isMuted ? "🔇" : "🔊";
+    btn.textContent = copilotState.isMuted ? "🔇" : "Mute";
     btn.title = copilotState.isMuted ? "Unmute Copilot Voice" : "Mute / Stop Voice";
     btn.setAttribute("aria-pressed", copilotState.isMuted ? "true" : "false");
     btn.classList.toggle("muted", copilotState.isMuted);
@@ -855,14 +858,24 @@
     });
   }
 
-  async function speakCopilotText(text, { fromUserGesture = false } = {}) {
+  async function speakText(text, { forcePlay = false } = {}) {
     const cleanText = normalizeText(text);
     if (!cleanText) return;
-    if (copilotState.isMuted || copilotState.tabMuted) {
-      return;
+
+    copilotState.currentText = cleanText;
+
+    // Instant barge-in: stop any playing <audio> AND cancel Web Speech immediately.
+    stopAllSpeech();
+
+    if (forcePlay && copilotState.isMuted) {
+      copilotState.isMuted = false;
+      updateMuteButtonUI();
+      chrome.storage.local.set({ gt_muted: false }).catch(() => {});
     }
 
-    stopAllSpeech();
+    if (!forcePlay && (copilotState.isMuted || copilotState.tabMuted)) {
+      return;
+    }
 
     try {
       const resp = await sendRuntimeMessage({
@@ -872,51 +885,35 @@
         language: "en",
       });
       const audioData = (resp && resp.data) ?? resp;
+      const rawBase64 =
+        (resp && resp.audioBase64) ||
+        (audioData && audioData.audioBase64) ||
+        (resp && resp.audioDataUrl) ||
+        (audioData && audioData.audioDataUrl) ||
+        "";
 
-      if (
-        !resp ||
-        resp.ok === false ||
-        (!resp.audioDataUrl && !(audioData && (audioData.audioDataUrl || audioData.audioBase64)))
-      ) {
+      if (!resp || resp.ok === false || !rawBase64) {
         throw new Error((resp && resp.error) || "Audio relay failed");
       }
 
-      if (copilotState.isMuted || copilotState.isListening) {
+      if ((!forcePlay && copilotState.isMuted) || copilotState.isListening) {
         return;
       }
 
-      const dataUrl = resp.audioDataUrl || (audioData && audioData.audioDataUrl);
-      if (dataUrl) {
-        copilotState.audioEl.src = dataUrl;
-      } else {
-        const blobUrl = base64ToBlobUrl(
-          audioData.audioBase64,
-          audioData.mimeType || "audio/mpeg"
-        );
-        copilotState.audioObjectUrl = blobUrl;
-        copilotState.audioEl.src = blobUrl;
-      }
+      const mimeType =
+        (resp && resp.mimeType) ||
+        (audioData && audioData.mimeType) ||
+        "audio/mpeg";
+      const blobUrl = base64ToBlobUrl(rawBase64, mimeType);
+      const audio = new Audio(blobUrl);
+      copilotState.audioEl = audio;
+      copilotState.audioObjectUrl = blobUrl;
 
-      try {
-        await copilotState.audioEl.play();
-        hideTapToPlay();
-      } catch (_autoplayErr) {
-        if (!fromUserGesture) {
-          showTapToPlay(cleanText);
-        }
-      }
+      await audio.play();
     } catch (_err) {
-      // Fallback to browser SpeechSynthesis if ElevenLabs /audio is unreachable
-      if (copilotState.isMuted || copilotState.isListening) return;
-      if ("speechSynthesis" in window) {
-        try {
-          const utterance = new SpeechSynthesisUtterance(cleanText);
-          utterance.lang = "en-IN";
-          window.speechSynthesis.speak(utterance);
-        } catch (_ttsErr) {
-          if (!fromUserGesture) showTapToPlay(cleanText);
-        }
-      }
+      // Automatic fallback (never silent): speak immediately via browser speechSynthesis.
+      if ((!forcePlay && copilotState.isMuted) || copilotState.isListening) return;
+      speakWithSpeechSynthesis(cleanText);
     }
   }
 
@@ -1142,12 +1139,13 @@
       normalizeText(audit.audio_summary) ||
       normalizeText(audit.verdict_headline) ||
       "Audit ready. Click Details or ask a question.";
+    copilotState.currentText = briefing;
     captionText.textContent = briefing;
 
     renderCopilotDrawer(audit);
 
     if (autoSpeak && !copilotState.isMuted && !copilotState.tabMuted) {
-      speakCopilotText(briefing, { fromUserGesture: false });
+      speakText(briefing);
     }
   }
 
@@ -1200,6 +1198,7 @@
         copilotState.tabMuted = chatData.tabMuted;
       }
 
+      copilotState.currentText = replyText;
       if (copilotState.refs.captionText) {
         copilotState.refs.captionText.textContent = replyText;
       }
@@ -1207,7 +1206,7 @@
         copilotState.refs.askInput.value = "";
       }
       if (!copilotState.isMuted && !copilotState.tabMuted) {
-        await speakCopilotText(replyText, { fromUserGesture });
+        await speakText(replyText);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1351,7 +1350,7 @@
 
     try {
       const stored = await chrome.storage.local.get(["gt_muted", "userPriorities"]);
-      copilotState.isMuted = Boolean(stored.gt_muted);
+      copilotState.isMuted = stored.gt_muted === true;
       updateMuteButtonUI();
 
       const savedPrios = Array.isArray(stored.userPriorities)
@@ -1598,6 +1597,16 @@
         background: rgba(127, 29, 29, 0.45);
         border-color: rgba(248, 113, 113, 0.45);
       }
+      .gt-play-btn {
+        background: rgba(37, 99, 235, 0.28);
+        border-color: rgba(96, 165, 250, 0.55);
+        color: #dbeafe;
+      }
+      .gt-play-btn:hover {
+        background: rgba(37, 99, 235, 0.45);
+        border-color: rgba(147, 197, 253, 0.85);
+        color: #ffffff;
+      }
       .gt-icon-btn {
         padding: 7px 9px;
         min-width: 30px;
@@ -1645,6 +1654,15 @@
       }
       .gt-wrap.gt-light .gt-ctrl-btn:hover {
         background: #e2e8f0;
+      }
+      .gt-wrap.gt-light .gt-play-btn {
+        background: #dbeafe;
+        border-color: #60a5fa;
+        color: #1d4ed8;
+      }
+      .gt-wrap.gt-light .gt-play-btn:hover {
+        background: #bfdbfe;
+        color: #1e40af;
       }
       .gt-wrap.gt-light .gt-ask-input {
         background: #f8fafc;
@@ -2027,26 +2045,27 @@
     captionText.className = "gt-caption";
     captionText.textContent = "GroundTruth Live ready — checking owner feedback...";
 
-    const tapPlayBtn = document.createElement("button");
-    tapPlayBtn.type = "button";
-    tapPlayBtn.className = "gt-tap-play hidden";
-    tapPlayBtn.textContent = "▶ Tap to Play";
-    tapPlayBtn.addEventListener("click", () => {
-      const text = copilotState.pendingAutoplayText || captionText.textContent;
-      hideTapToPlay();
-      speakCopilotText(text, { fromUserGesture: true });
-    });
-
-    captionWrap.append(captionText, tapPlayBtn);
+    captionWrap.append(captionText);
     center.append(verdictPill, captionWrap);
 
     const controls = document.createElement("div");
     controls.className = "gt-controls";
 
+    const playBtn = document.createElement("button");
+    playBtn.type = "button";
+    playBtn.className = "gt-ctrl-btn gt-play-btn";
+    playBtn.textContent = "🔊 Play";
+    playBtn.title = "Play briefing audio";
+    playBtn.setAttribute("aria-label", "Play briefing audio");
+    playBtn.addEventListener("click", () => {
+      const text = copilotState.currentText || captionText.textContent;
+      speakText(text, { forcePlay: true });
+    });
+
     const muteBtn = document.createElement("button");
     muteBtn.type = "button";
     muteBtn.className = "gt-ctrl-btn";
-    muteBtn.textContent = "🔊";
+    muteBtn.textContent = "Mute";
     muteBtn.addEventListener("click", () => {
       copilotState.isMuted = !copilotState.isMuted;
       if (copilotState.isMuted) {
@@ -2098,7 +2117,7 @@
       dismissCopilotBar({ notifyBackground: true, persistDisabled: true });
     });
 
-    controls.append(muteBtn, themeBtn, detailsBtn, minBtn, closeBtn);
+    controls.append(playBtn, muteBtn, themeBtn, detailsBtn, minBtn, closeBtn);
     barTop.append(center, controls);
 
     // Compact minimized pill (hidden unless user clicks Minimize '—')
@@ -2168,7 +2187,7 @@
       speakLabel,
       verdictPill,
       captionText,
-      tapPlayBtn,
+      playBtn,
       muteBtn,
       themeBtn,
       detailsBtn,
@@ -2188,7 +2207,7 @@
     };
 
     chrome.storage.local.get(["gt_muted", "gt_theme"]).then((stored) => {
-      copilotState.isMuted = Boolean(stored.gt_muted);
+      copilotState.isMuted = stored.gt_muted === true;
       copilotState.isLightTheme = stored.gt_theme === "light";
       updateMuteButtonUI();
       updateThemeUI();
@@ -2201,7 +2220,7 @@
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName !== "local") return;
     if (changes.gt_muted) {
-      copilotState.isMuted = Boolean(changes.gt_muted.newValue);
+      copilotState.isMuted = changes.gt_muted.newValue === true;
       if (copilotState.isMuted) stopAllSpeech();
       updateMuteButtonUI();
     }

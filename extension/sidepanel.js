@@ -37,7 +37,7 @@
     verdictPill: document.getElementById("verdict-pill"),
     scoreBadge: document.getElementById("score-badge"),
     truthScoreValue: document.getElementById("truth-score-value"),
-    tapPlayBtn: document.getElementById("tap-play-btn"),
+    playAudioBtn: document.getElementById("play-audio-btn"),
     verdictHeadline: document.getElementById("verdict-headline"),
     liveBriefingText: document.getElementById("live-briefing-text"),
     productMeta: document.getElementById("product-meta"),
@@ -73,14 +73,48 @@
     sourceBreakdownMeta: document.getElementById("source-breakdown-meta"),
   };
 
-  const audioPlayer = new Audio();
+  let currentAudioEl = null;
   let currentAudioObjectUrl = null;
-  let pendingAutoplayText = "";
+  let currentSpokenText = "";
   let isMuted = false;
   let tabMuted = false;
   let isListening = false;
   let activeRecognition = null;
   let barEnabled = true;
+
+  function sendMessageOnce(message) {
+    return new Promise((resolve, reject) => {
+      try {
+        chrome.runtime.sendMessage(message, (response) => {
+          const lastErr = chrome.runtime.lastError;
+          if (lastErr) {
+            reject(new Error(lastErr.message || "Extension runtime error"));
+            return;
+          }
+          if (response === undefined) {
+            reject(new Error("Empty response from extension background"));
+            return;
+          }
+          resolve(response);
+        });
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async function sendRuntimeMessage(message, { retryOnce = true } = {}) {
+    try {
+      return await sendMessageOnce(message);
+    } catch (firstErr) {
+      if (!retryOnce) throw firstErr;
+      await new Promise((r) => setTimeout(r, 250));
+      try {
+        await sendMessageOnce({ type: "GROUNDTRUTH_PING" }).catch(() => {});
+      } catch (_pingErr) {}
+      return sendMessageOnce(message);
+    }
+  }
 
   let currentCategory = "complex_tech";
   let currentTechSubtype = "phone";
@@ -137,12 +171,18 @@
   }
 
   function stopAllSpeech() {
-    try {
-      audioPlayer.pause();
-      audioPlayer.currentTime = 0;
-    } catch (_err) {}
+    if (currentAudioEl) {
+      try {
+        currentAudioEl.pause();
+        currentAudioEl.currentTime = 0;
+        currentAudioEl.src = "";
+      } catch (_err) {}
+      currentAudioEl = null;
+    }
     if (currentAudioObjectUrl) {
-      URL.revokeObjectURL(currentAudioObjectUrl);
+      try {
+        URL.revokeObjectURL(currentAudioObjectUrl);
+      } catch (_err) {}
       currentAudioObjectUrl = null;
     }
     if ("speechSynthesis" in window) {
@@ -150,12 +190,21 @@
         window.speechSynthesis.cancel();
       } catch (_err) {}
     }
-    pendingAutoplayText = "";
-    elements.tapPlayBtn.classList.add("hidden");
+  }
+
+  function speakWithSpeechSynthesis(cleanText) {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    try {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(cleanText);
+      utter.lang = "en-IN";
+      utter.rate = 1.05;
+      window.speechSynthesis.speak(utter);
+    } catch (_ttsErr) {}
   }
 
   function updateMuteUI() {
-    elements.muteBtn.textContent = isMuted ? "🔇" : "🔊";
+    elements.muteBtn.textContent = isMuted ? "🔇" : "Mute";
     elements.muteBtn.title = isMuted ? "Unmute Copilot Voice" : "Mute / Stop Voice";
     elements.muteBtn.setAttribute("aria-pressed", isMuted ? "true" : "false");
     elements.muteBtn.classList.toggle("muted", isMuted);
@@ -182,11 +231,23 @@
     }
   }
 
-  async function speakBriefing(text, { fromUserGesture = false } = {}) {
+  async function speakText(text, { forcePlay = false } = {}) {
     const cleanText = String(text || "").replace(/\s+/g, " ").trim();
-    if (!cleanText || isMuted || tabMuted) return;
+    if (!cleanText) return;
 
+    currentSpokenText = cleanText;
+
+    // Instant barge-in: stop any playing <audio> AND cancel Web Speech immediately.
     stopAllSpeech();
+
+    if (forcePlay && isMuted) {
+      isMuted = false;
+      updateMuteUI();
+      chrome.storage.local.set({ gt_muted: false }).catch(() => {});
+    }
+
+    if (!forcePlay && (isMuted || tabMuted)) return;
+
     const backendUrl = normalizeBackendUrl(elements.backendUrlInput.value);
 
     try {
@@ -205,28 +266,17 @@
         throw new Error("Empty audio stream");
       }
 
-      if (isMuted || isListening) return;
+      if ((!forcePlay && isMuted) || isListening) return;
 
-      currentAudioObjectUrl = URL.createObjectURL(audioBlob);
-      audioPlayer.src = currentAudioObjectUrl;
-      try {
-        await audioPlayer.play();
-        elements.tapPlayBtn.classList.add("hidden");
-      } catch (_autoplayErr) {
-        if (!fromUserGesture) {
-          pendingAutoplayText = cleanText;
-          elements.tapPlayBtn.classList.remove("hidden");
-        }
-      }
+      const objectUrl = URL.createObjectURL(audioBlob);
+      const audio = new Audio(objectUrl);
+      currentAudioObjectUrl = objectUrl;
+      currentAudioEl = audio;
+      await audio.play();
     } catch (_err) {
-      if (isMuted || isListening) return;
-      if ("speechSynthesis" in window) {
-        try {
-          const utterance = new SpeechSynthesisUtterance(cleanText);
-          utterance.lang = "en-IN";
-          window.speechSynthesis.speak(utterance);
-        } catch (_ttsErr) {}
-      }
+      // Automatic fallback (never silent): immediately speak via browser speechSynthesis.
+      if ((!forcePlay && isMuted) || isListening) return;
+      speakWithSpeechSynthesis(cleanText);
     }
   }
 
@@ -276,7 +326,7 @@
 
   async function detectAndApplyPageContext() {
     try {
-      const response = await chrome.runtime.sendMessage({
+      const response = await sendRuntimeMessage({
         type: "DETECT_PAGE_CONTEXT",
       });
       if (response && response.ok && response.data) {
@@ -478,6 +528,7 @@
       String(audit.live_briefing || "").trim() ||
       String(audit.audio_summary || "").trim() ||
       elements.verdictHeadline.textContent;
+    currentSpokenText = briefing;
     elements.liveBriefingText.textContent = briefing;
 
     const metaParts = [];
@@ -650,7 +701,7 @@
     activateTab(score < 75 ? "picks" : "claims");
 
     if (autoSpeak && !isMuted && !tabMuted) {
-      speakBriefing(briefing, { fromUserGesture: true });
+      speakText(briefing);
     }
   }
 
@@ -697,10 +748,11 @@
         throw new Error("Backend returned an empty chat reply.");
       }
 
+      currentSpokenText = replyText;
       elements.liveBriefingText.textContent = replyText;
       elements.askInput.value = "";
       if (!isMuted && !tabMuted) {
-        await speakBriefing(replyText, { fromUserGesture: true });
+        await speakText(replyText);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -832,7 +884,7 @@
     ]);
     const backendUrl = normalizeBackendUrl(stored.backendUrl);
     elements.backendUrlInput.value = backendUrl;
-    isMuted = Boolean(stored.gt_muted);
+    isMuted = stored.gt_muted === true;
     updateMuteUI();
     barEnabled = stored.gt_bar_enabled !== false;
     updateBarToggleUI();
@@ -902,10 +954,9 @@
     chrome.storage.local.set({ gt_muted: isMuted }).catch(() => {});
   });
 
-  elements.tapPlayBtn.addEventListener("click", () => {
-    const text = pendingAutoplayText || elements.liveBriefingText.textContent;
-    elements.tapPlayBtn.classList.add("hidden");
-    speakBriefing(text, { fromUserGesture: true });
+  elements.playAudioBtn.addEventListener("click", () => {
+    const text = currentSpokenText || elements.liveBriefingText.textContent;
+    speakText(text, { forcePlay: true });
   });
 
   elements.backendForm.addEventListener("submit", async (event) => {
@@ -940,7 +991,7 @@
     });
 
     try {
-      const response = await chrome.runtime.sendMessage({
+      const response = await sendRuntimeMessage({
         type: "RUN_AUDIT",
         backendUrl,
         userPriorities,
@@ -985,7 +1036,7 @@
       // Fallback via background service worker (which injects content.js if needed)
     }
 
-    chrome.runtime.sendMessage({ type: actionType }).catch(() => {});
+    sendRuntimeMessage({ type: actionType }, { retryOnce: false }).catch(() => {});
   });
 
   elements.closePanelBtn.addEventListener("click", () => {
@@ -1013,7 +1064,7 @@
 
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName === "local" && changes.gt_muted) {
-      isMuted = Boolean(changes.gt_muted.newValue);
+      isMuted = changes.gt_muted.newValue === true;
       if (isMuted) stopAllSpeech();
       updateMuteUI();
     }
