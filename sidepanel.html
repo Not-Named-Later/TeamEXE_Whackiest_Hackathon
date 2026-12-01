@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GroundTruth Audit Panel</title>
+  <link rel="stylesheet" href="sidepanel.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="brand-row">
+        <div>
+          <h1 class="brand-title">GroundTruth</h1>
+          <p class="brand-subtitle">Consumer-Advocate Listing Auditor</p>
+        </div>
+        <span id="cache-badge" class="pill pill-hidden" aria-live="polite"></span>
+      </div>
+
+      <form id="backend-form" class="backend-bar" autocomplete="off">
+        <label for="backend-url" class="sr-only">Backend API URL</label>
+        <input
+          id="backend-url"
+          type="url"
+          placeholder="http://127.0.0.1:8000"
+          spellcheck="false"
+        />
+        <button id="save-backend-btn" type="submit" class="btn btn-secondary">Save</button>
+      </form>
+      <p id="backend-status" class="helper-text" aria-live="polite"></p>
+    </header>
+
+    <section class="action-section">
+      <button id="audit-btn" type="button" class="btn btn-primary">
+        <span id="audit-btn-label">Audit Current Page</span>
+      </button>
+      <div id="error-banner" class="error-banner hidden" role="alert"></div>
+    </section>
+
+    <main id="empty-state" class="empty-state">
+      <div class="empty-card">
+        <h2>Ready to verify claims</h2>
+        <p>
+          Open any Amazon, Flipkart, or local <code>demo_page.html</code> product listing
+          and click <strong>Audit Current Page</strong> to cross-check marketing claims
+          against real Reddit owner discussions.
+        </p>
+      </div>
+    </main>
+
+    <main id="results-container" class="results hidden">
+      <!-- Score & Telemetry -->
+      <section class="card score-card">
+        <div class="score-header">
+          <div id="score-ring" class="score-ring score-mid">
+            <span id="truth-score-value" class="score-number">--</span>
+            <span class="score-denom">/100</span>
+          </div>
+          <div class="score-meta">
+            <span id="score-verdict" class="verdict-label">Truth Score</span>
+            <h2 id="product-title" class="product-title"></h2>
+            <p id="highlight-meta" class="meta-caption"></p>
+          </div>
+        </div>
+
+        <div class="telemetry-grid" aria-label="Reddit Evidence Telemetry">
+          <div class="telemetry-cell">
+            <span id="tel-scanned" class="telemetry-num">0</span>
+            <span class="telemetry-label">Scanned</span>
+          </div>
+          <div class="telemetry-cell">
+            <span id="tel-dropped" class="telemetry-num">0</span>
+            <span class="telemetry-label">Dropped</span>
+          </div>
+          <div class="telemetry-cell telemetry-cell-verified">
+            <span id="tel-verified" class="telemetry-num">0</span>
+            <span class="telemetry-label">Verified</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Audio Summary -->
+      <section class="card audio-card">
+        <div class="section-heading">
+          <h3>Verdict Summary</h3>
+          <button id="listen-btn" type="button" class="btn btn-accent">
+            Listen to Summary
+          </button>
+        </div>
+        <p id="audio-summary-text" class="summary-text"></p>
+        <p id="audio-error" class="inline-error hidden" role="alert"></p>
+        <audio id="summary-audio" class="audio-player hidden" controls></audio>
+      </section>
+
+      <!-- Seller Safety -->
+      <section class="card seller-card">
+        <div class="section-heading">
+          <h3>Seller Safety</h3>
+          <span id="seller-risk-badge" class="pill">LOW RISK</span>
+        </div>
+        <p id="seller-name" class="seller-name"></p>
+        <ul id="seller-warnings" class="warning-list"></ul>
+        <p id="seller-safe-note" class="safe-note hidden">
+          No major return-policy or seller red flags detected.
+        </p>
+      </section>
+
+      <!-- Claim Markers -->
+      <section class="section-block">
+        <div class="section-heading">
+          <h3>Claim Verification</h3>
+          <span id="claims-count" class="count-tag">0</span>
+        </div>
+        <div id="claim-markers-list" class="claims-list"></div>
+      </section>
+
+      <!-- Failure Radar -->
+      <section class="card">
+        <div class="section-heading">
+          <h3>Long-Term Failure Radar</h3>
+        </div>
+        <ul id="failure-radar-list" class="radar-list"></ul>
+      </section>
+
+      <!-- Unboxing Checklist -->
+      <section class="card">
+        <div class="section-heading">
+          <h3>Day-One Unboxing Checklist</h3>
+        </div>
+        <ul id="unboxing-checklist" class="checklist"></ul>
+      </section>
+    </main>
+  </div>
+
+  <script src="sidepanel.js"></script>
+</body>
+</html>

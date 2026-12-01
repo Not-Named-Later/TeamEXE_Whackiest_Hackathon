@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "GroundTruth",
+  "version": "1.0.0",
+  "description": "Audit e-commerce product claims against verified Reddit owner discussions.",
+  "permissions": [
+    "sidePanel",
+    "activeTab",
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:8000/*",
+    "*://*/*"
+  ],
+  "action": {
+    "default_title": "Open GroundTruth Audit Panel"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}
