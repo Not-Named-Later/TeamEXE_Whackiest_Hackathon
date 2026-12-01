@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GroundTruth — Enable Microphone</title>
+  <style>
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #0b1120;
+      color: #f8fafc;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    .card {
+      max-width: 440px;
+      padding: 28px 24px;
+      border-radius: 16px;
+      background: #111c33;
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      text-align: center;
+      box-shadow: 0 18px 40px rgba(2, 6, 23, 0.5);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 19px;
+      font-weight: 800;
+    }
+    p {
+      margin: 0;
+      font-size: 14px;
+      line-height: 1.45;
+      color: #cbd5e1;
+    }
+    .allow-btn {
+      border: none;
+      border-radius: 999px;
+      padding: 10px 20px;
+      background: linear-gradient(135deg, #2563eb 0%, #7c3aed 100%);
+      color: #ffffff;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+      box-shadow: 0 0 18px rgba(59, 130, 246, 0.45);
+    }
+    .allow-btn:hover {
+      filter: brightness(1.08);
+    }
+    .hidden { display: none; }
+    .ok { color: #86efac; font-weight: 700; }
+    .err { color: #fca5a5; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>GroundTruth Voice Copilot</h1>
+    <p id="status-msg">Click below or accept Chrome's prompt to enable microphone access.</p>
+    <button id="allow-mic-btn" type="button" class="allow-btn">
+      🎙 Allow Microphone Access
+    </button>
+  </main>
+  <script src="permission.js"></script>
+</body>
+</html>

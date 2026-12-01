@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GroundTruth Live Copilot</title>
+  <link rel="stylesheet" href="sidepanel.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="brand-row">
+        <div>
+          <h1 class="brand-title">GroundTruth Live</h1>
+          <p class="brand-subtitle">Owner-Backed Voice &amp; Listing Copilot</p>
+        </div>
+        <div class="header-actions">
+          <span id="cache-badge" class="pill pill-hidden" aria-live="polite"></span>
+          <button
+            id="toggle-bar-btn"
+            type="button"
+            class="header-btn"
+            title="Show or hide the on-page floating bar"
+            aria-pressed="true"
+          >
+            Bar: On
+          </button>
+          <button
+            id="close-panel-btn"
+            type="button"
+            class="header-btn header-close-btn"
+            title="Close side panel"
+            aria-label="Close side panel"
+          >
+            ×
+          </button>
+        </div>
+      </div>
+
+      <form id="backend-form" class="backend-bar" autocomplete="off">
+        <label for="backend-url" class="sr-only">Backend API URL</label>
+        <input
+          id="backend-url"
+          type="url"
+          placeholder="http://127.0.0.1:8000"
+          spellcheck="false"
+        />
+        <button id="save-backend-btn" type="submit" class="btn btn-secondary">Save</button>
+      </form>
+      <p id="backend-status" class="helper-text" aria-live="polite"></p>
+    </header>
+
+    <section class="action-section">
+      <!-- Shown only for complex_tech (multi-select) -->
+      <div id="priority-selector" class="priority-row" role="group" aria-label="Buyer Priorities"></div>
+
+      <!-- Shown only for sensitive_beauty -->
+      <div id="beauty-query-box" class="beauty-query-box hidden">
+        <label for="specific-query-input" class="sr-only">Specific ingredient or concern</label>
+        <input
+          id="specific-query-input"
+          type="text"
+          placeholder="Specific ingredient or concern? (e.g., Salicylic Acid, Sensitive Skin)"
+          autocomplete="off"
+        />
+      </div>
+
+      <button id="audit-btn" type="button" class="btn btn-primary">
+        <span id="audit-btn-label">Audit Current Page</span>
+      </button>
+      <div id="error-banner" class="error-banner hidden" role="alert"></div>
+    </section>
+
+    <main id="empty-state" class="empty-state">
+      <div class="empty-card">
+        <h2>Ready for Live Audit</h2>
+        <p>
+          Open an Amazon, Flipkart, or local <code>demo_page.html</code> product page and
+          click <strong>Audit Current Page</strong>.
+        </p>
+      </div>
+    </main>
+
+    <main id="results-container" class="results hidden">
+      <!-- Verdict Hero + Gemini Live Speak / Ask Copilot Bar -->
+      <section class="card hero-card">
+        <div class="hero-top-row">
+          <div class="hero-badges">
+            <span id="verdict-pill" class="verdict-pill verdict-caution">CAUTION</span>
+            <span id="score-badge" class="score-badge score-mid">
+              <strong id="truth-score-value">--</strong><span>/100</span>
+            </span>
+          </div>
+          <div class="hero-top-actions">
+            <button id="tap-play-btn" type="button" class="tap-play-btn hidden">
+              ▶ Tap to Play
+            </button>
+            <button id="mute-btn" type="button" class="ctrl-btn" title="Mute / Stop Voice" aria-pressed="false">
+              🔊
+            </button>
+          </div>
+        </div>
+
+        <h2 id="verdict-headline" class="verdict-headline"></h2>
+        <p id="live-briefing-text" class="live-briefing-text"></p>
+        <p id="product-meta" class="meta-caption"></p>
+
+        <!-- Both Voice (Speak) and Direct Text Input always visible side-by-side -->
+        <div class="live-input-row">
+          <button id="speak-btn" type="button" class="speak-btn">
+            <span class="speak-orb" aria-hidden="true"></span>
+            <span aria-hidden="true">🎙</span>
+            <span id="speak-btn-label">Speak</span>
+          </button>
+          <form id="ask-form" class="ask-form" autocomplete="off">
+            <label for="ask-input" class="sr-only">Ask by voice or type</label>
+            <input
+              id="ask-input"
+              type="text"
+              placeholder="Ask by voice or type..."
+            />
+            <button id="ask-send-btn" type="submit" class="btn btn-ask-send">Send</button>
+          </form>
+        </div>
+
+        <div id="mic-permission-bar" class="mic-permission-bar hidden" role="status">
+          <span id="mic-permission-text" class="ask-note">Allow mic access</span>
+          <button id="enable-mic-btn" type="button" class="btn btn-enable-mic">
+            Enable Mic
+          </button>
+        </div>
+      </section>
+
+      <!-- 3 Clean Tabs -->
+      <nav class="tab-bar" role="tablist" aria-label="Audit Details">
+        <button
+          id="tab-btn-picks"
+          type="button"
+          class="tab-btn"
+          role="tab"
+          data-tab="picks"
+          aria-selected="false"
+          aria-controls="tab-panel-picks"
+        >
+          Better Picks
+          <span id="picks-count" class="tab-count">0</span>
+        </button>
+        <button
+          id="tab-btn-claims"
+          type="button"
+          class="tab-btn"
+          role="tab"
+          data-tab="claims"
+          aria-selected="false"
+          aria-controls="tab-panel-claims"
+        >
+          Claims
+          <span id="claims-count" class="tab-count">0</span>
+        </button>
+        <button
+          id="tab-btn-ownership"
+          type="button"
+          class="tab-btn"
+          role="tab"
+          data-tab="ownership"
+          aria-selected="false"
+          aria-controls="tab-panel-ownership"
+        >
+          Ownership
+        </button>
+      </nav>
+
+      <!-- Tab 1: Better Picks -->
+      <section id="tab-panel-picks" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-picks">
+        <div id="alternatives-list" class="stack-list"></div>
+      </section>
+
+      <!-- Tab 2: Condensed Claims -->
+      <section id="tab-panel-claims" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-claims">
+        <div id="claims-summary-card" class="card claims-summary-card">
+          <span class="claims-summary-label">Claims Verdict</span>
+          <p id="claims-summary-text" class="claims-summary-text"></p>
+        </div>
+
+        <div id="seller-banner" class="card seller-banner">
+          <div class="seller-badge-row">
+            <span id="seller-risk-badge" class="seller-pill pill-low">Seller · LOW RISK</span>
+          </div>
+          <ul id="seller-warnings" class="warning-list hidden"></ul>
+        </div>
+
+        <details id="detailed-claims-details" class="expandable-details">
+          <summary id="detailed-claims-summary" class="expandable-summary">
+            Expand claim checks (0)
+          </summary>
+          <div id="claim-markers-list" class="stack-list expandable-list"></div>
+        </details>
+      </section>
+
+      <!-- Tab 3: Ownership (Bold Lead Phrases + Clamped Secondary Copy) -->
+      <section id="tab-panel-ownership" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-ownership">
+        <div class="card">
+          <h3 class="section-label">Long-Term Failure Radar</h3>
+          <ul id="failure-radar-list" class="radar-list"></ul>
+        </div>
+
+        <div class="card">
+          <h3 class="section-label">Day-One Unboxing Checklist</h3>
+          <ul id="unboxing-checklist" class="checklist"></ul>
+        </div>
+
+        <div class="card telemetry-card">
+          <div class="telemetry-grid" aria-label="Evidence Telemetry">
+            <div class="telemetry-cell">
+              <span id="tel-scanned" class="telemetry-num">0</span>
+              <span class="telemetry-label">Scanned</span>
+            </div>
+            <div class="telemetry-cell">
+              <span id="tel-dropped" class="telemetry-num">0</span>
+              <span class="telemetry-label">Dropped</span>
+            </div>
+            <div class="telemetry-cell telemetry-cell-verified">
+              <span id="tel-verified" class="telemetry-num">0</span>
+              <span class="telemetry-label">Verified</span>
+            </div>
+          </div>
+          <p id="source-breakdown-meta" class="meta-caption telemetry-caption"></p>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="sidepanel.js"></script>
+</body>
+</html>
