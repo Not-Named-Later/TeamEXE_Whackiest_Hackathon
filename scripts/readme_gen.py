@@ -1,11 +1,11 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """Generate/update README.md tailored to the project's category.
 
 Inputs: PROBLEM_STATEMENT.md (the hackathon problem), repo tree, manifests,
 code samples, and the existing README (preserved where relevant).
 Needs GEMINI_API_KEY.
 """
-import json, os, pathlib, sys, urllib.request
+import json, os, pathlib, sys, time, urllib.error, urllib.request
 
 SKIP = {".git", "node_modules", "venv", ".venv", "__pycache__", "dist", "build", ".github"}
 MANIFESTS = ["package.json", "requirements.txt", "pyproject.toml", "pom.xml", "go.mod",
@@ -15,7 +15,7 @@ CODE_EXT = {".py", ".js", ".ts", ".tsx", ".jsx", ".java", ".go", ".rs", ".c", ".
 
 def read(path, limit):
     try:
-        return pathlib.Path(path).read_text(errors="ignore")[:limit]
+        return pathlib.Path(path).read_text(encoding="utf-8", errors="ignore")[:limit]
     except Exception:
         return ""
 
@@ -40,10 +40,10 @@ PROMPT = """You write READMEs for hackathon projects. Using ONLY the context bel
 
 1. Decide the project category: AI/ML, fintech, web app, developer tool, mobile app, data/analytics, IoT/hardware, or other.
 2. Pick sections that fit THAT category, e.g.
-   - AI/ML: problem, approach, models, datasets, evaluation metrics, results, how to run inference/training
-   - fintech: financial use case, transaction workflow, security & compliance, architecture, setup
-   - web app: features, architecture, tech stack, installation, usage
-   - developer tool: what it does, installation, commands, integrations/config, examples
+  - AI/ML: problem, approach, models, datasets, evaluation metrics, results, how to run inference/training
+  - fintech: financial use case, transaction workflow, security & compliance, architecture, setup
+  - web app: features, architecture, tech stack, installation, usage
+  - developer tool: what it does, installation, commands, integrations/config, examples
 3. Keep valuable existing content (team name, demo links, screenshots, badges, accurate sections).
 4. Never invent features, metrics, URLs or team members. If something is unknown, omit it.
 5. Open with a one-paragraph description of what the project does and why, tied to the problem statement.
@@ -53,22 +53,49 @@ CONTEXT:
 """
 
 
+def call_gemini(key, body):
+    preferred = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+    models = list(dict.fromkeys([preferred, "gemini-3.8-flash-lite", "gemini-2.5-flash"]))
+    last_err = None
+
+    for model in models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        for attempt in range(1, 4):
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"x-goog-api-key": key, "content-type": "application/json"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    print(f"Generated README using {model}", flush=True)
+                    return json.load(resp)
+            except urllib.error.HTTPError as e:
+                err_body = e.read().decode("utf-8", errors="replace")
+                last_err = f"{model} HTTP {e.code}: {err_body}"
+                if e.code in (429, 500, 502, 503, 504) and attempt < 3:
+                    wait = attempt * 8
+                    print(f"{model} returned HTTP {e.code}, retrying in {wait}s ({attempt}/3)...", flush=True)
+                    time.sleep(wait)
+                else:
+                    print(f"Switching away from {model} ({e.code})...", flush=True)
+                    break
+
+    raise RuntimeError(f"All Gemini models failed. Last error: {last_err}")
+
+
 def main():
     key = os.environ.get("GEMINI_API_KEY")
     if not key:
         sys.exit("GEMINI_API_KEY not set")
-    model = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
     body = json.dumps({"contents": [{"parts": [{"text": PROMPT + build_context()}]}],
-                       "generationConfig": {"maxOutputTokens": 8000, "temperature": 0.3}}).encode()
-    req = urllib.request.Request(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-        data=body, headers={"x-goog-api-key": key, "content-type": "application/json"})
-    data = json.load(urllib.request.urlopen(req, timeout=120))
+                       "generationConfig": {"maxOutputTokens": 8000, "temperature": 0.3}}).encode("utf-8")
+    data = call_gemini(key, body)
     text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
     if text.startswith("```"):
         text = text.strip("`").removeprefix("markdown").strip()
-    pathlib.Path("README.md").write_text(text + "\n")
-    print("README.md updated")
+    pathlib.Path("README.md").write_text(text + "\n", encoding="utf-8")
+    print("README.md updated", flush=True)
 
 
 if __name__ == "__main__":
