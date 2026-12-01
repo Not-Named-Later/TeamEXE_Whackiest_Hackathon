@@ -49,30 +49,26 @@ CONTEXT:
 
 
 def call_gemini(key, body):
-    preferred = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
-    models = list(dict.fromkeys([preferred, "gemini-3.8-flash-lite", "gemini-2.5-flash"]))
+    preferred = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash-lite")
+    models = list(dict.fromkeys([preferred, "gemini-3.8-flash", "gemini-2.5-flash"]))
 
     for model in models:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        for attempt in range(1, 4):
+        for attempt in range(1, 3):
             req = urllib.request.Request(
                 url,
                 data=body,
                 headers={"x-goog-api-key": key, "content-type": "application/json"},
             )
             try:
-                with urllib.request.urlopen(req, timeout=120) as resp:
+                with urllib.request.urlopen(req, timeout=35) as resp:
                     print(f"Generated README using {model}", flush=True)
                     data = json.load(resp)
                     return data["candidates"][0]["content"]["parts"][0]["text"].strip()
-            except urllib.error.HTTPError as e:
-                if e.code in (429, 500, 502, 503, 504) and attempt < 3:
-                    wait = attempt * 8
-                    print(f"{model} returned HTTP {e.code}, retrying in {wait}s ({attempt}/3)...", flush=True)
-                    time.sleep(wait)
-                else:
-                    print(f"Switching away from {model} (HTTP {e.code})...", flush=True)
-                    break
+            except Exception as e:
+                print(f"{model} attempt {attempt}/2 failed ({type(e).__name__}: {e})", flush=True)
+                if attempt < 2:
+                    time.sleep(5)
     return None
 
 
@@ -101,7 +97,7 @@ def main():
         if text.startswith("```"):
             text = text.strip("`").removeprefix("markdown").strip()
     else:
-        print("All Gemini models returned 503/429; using structured repo fallback.", flush=True)
+        print("All Gemini models timed out or overloaded; using structured repo fallback.", flush=True)
         text = fallback_readme()
     pathlib.Path("README.md").write_text(text + "\n", encoding="utf-8")
     print("README.md updated", flush=True)
