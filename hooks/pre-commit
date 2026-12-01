@@ -1,0 +1,24 @@
+#!/bin/sh
+# wHACKiest pre-commit hook — inspect and classify staged changes
+
+find_python() {
+    for candidate in python3 python "C:/Users/notsw/AppData/Local/Python/bin/python.exe"; do
+        if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c "import whackiest" >/dev/null 2>&1; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    if command -v py >/dev/null 2>&1 && py -3 -c "import whackiest" >/dev/null 2>&1; then
+        echo "py -3"
+        return 0
+    fi
+    return 1
+}
+
+PY_CMD=$(find_python)
+if [ -z "$PY_CMD" ]; then
+    echo "[wHACKiest] Python with whackiest package not found; skipping pre-commit classification."
+    exit 0
+fi
+
+$PY_CMD -m whackiest.cli hook-pre-commit
