@@ -1,3 +1,43 @@
+# TeamEXE_Whackiest_Hackathon
+
+Automated developer workflow and repository documentation tool.
+
+## Project Structure
+- `.githooks/commit-msg`
+- `.githooks/prepare-commit-msg`
+- `.gitignore`
+- `.pre-commit-config.yaml`
+- `PROBLEM_STATEMENT.md`
+- `README.md`
+- `analyzer.py`
+- `background.js`
+- `content.js`
+- `filter.py`
+- `hooks/pre-commit`
+- `hooks/prepare-commit-msg`
+- `main.py`
+- `manifest.json`
+- `requirements.txt`
+- `retriever.py`
+- `schemas.py`
+- `scripts/commit_classifier.py`
+- `scripts/readme_gen.py`
+- `sidepanel.css`
+- `sidepanel.html`
+- `sidepanel.js`
+- `tests/test_whackiest.py`
+- `whackiest/__init__.py`
+- `whackiest/cli.py`
+- `whackiest/commit_classifier.py`
+- `whackiest/hooks.py`
+- `whackiest/readme_generator.py`
+
+## Setup & Usage
+1. Configure `GEMINI_API_KEY` in your local environment and GitHub Repository Secrets.
+2. Enable local hooks via `git config core.hooksPath hooks`.
+3. Push changes to trigger automatic README updates.
+
+## Existing Notes
 # GroundTruth
 
 Audit e-commerce product claims against verified Reddit owner discussions.
@@ -82,3 +122,4 @@ git config core.hooksPath hooks
 python -m whackiest.cli classify
 python -m whackiest.cli generate-readme --repo . --write
 ```
+
