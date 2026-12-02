@@ -313,6 +313,12 @@ def extract_search_query(title: str) -> str:
     return " ".join(tokens[:4])
 
 
+_UNIT_SPEC_TOKEN_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)?(?:gb|tb|mb|mah|hz|w|kw|ml|l|g|kg|mm|cm|mp|nm|k|fps|hrs?|ton|star|v)|[45]g)$",
+    re.IGNORECASE,
+)
+
+
 def extract_product_tokens(title: str) -> tuple[str, list[str], list[str]]:
     """Return (clean_product, core_tokens, variant_tokens) from a product title."""
     clean_product = extract_search_query(title)
@@ -325,7 +331,7 @@ def extract_product_tokens(title: str) -> tuple[str, list[str], list[str]]:
 
     for tok in raw_tokens:
         low = tok.lower()
-        if low in _STOPWORDS:
+        if low in _STOPWORDS or _UNIT_SPEC_TOKEN_RE.match(low):
             continue
         has_digit = any(ch.isdigit() for ch in low)
         if has_digit or low in _VARIANT_TIER_WORDS:
@@ -1026,8 +1032,8 @@ async def _fetch_reddit_source(
     short_query = " ".join(clean_product.split()[:4])
     use_serper = bool(os.getenv("SERPER_API_KEY", "").strip())
 
-    # Query 1: Plain-word Reddit + owner opinions + problems (NO 'site:' or 'OR' operators — Yahoo rejects them!)
-    q1 = f"{short_query} reddit opinions problems"
+    # Query 1: Reddit-first review discovery (plain words, NO 'site:' or 'OR' — works reliably across all categories)
+    q1 = f"{short_query} reddit review"
     search_rows = (
         await _serper_search(client, f"site:reddit.com {short_query} review", num_results=10)
         if use_serper
@@ -1117,35 +1123,24 @@ async def _fetch_reddit_source(
 
     _ingest_search_rows(search_rows)
 
-    # Query 2: Broaden to independent review/forum sites (GSMArena, XDA, RTINGS, TechRadar, SoundGuys, etc.)
-    # and additional Reddit threads whenever Q1 found fewer than 2 Reddit threads or fewer than 4 web items
-    if (len(discovered_posts) < 2 or len(unified_items) < 4) and not use_serper:
-        q2 = f"{short_query} review" if len(discovered_posts) >= 1 else f"{short_query} reddit review"
+    # Query 2: If fewer than 2 Reddit threads found, run a second Reddit-targeted query
+    # (splitting glued tokens like 'CE4' -> 'CE 4' or dropping a 4th qualifier like '8K'/'5G')
+    if len(discovered_posts) < 2 and not use_serper:
+        spaced_q = re.sub(r"\b([A-Za-z]{2,4})(\d{1,3})\b", r"\1 \2", short_query)
+        if spaced_q.lower() != short_query.lower():
+            q2 = f"{spaced_q} reddit"
+        elif len(short_query.split()) >= 4:
+            q2 = f"{' '.join(short_query.split()[:3])} reddit"
+        else:
+            q2 = f"{short_query} reddit opinions"
         rows_q2 = await _ddgs_search_safe(q2, max_results=10, backends=("yahoo",))
         _ingest_search_rows(rows_q2)
 
-    # Query 3: If STILL 0 Reddit threads found, try broader model name + 'reddit' (drops 4th qualifier like 8K/5G)
-    if not discovered_posts and not use_serper:
-        broader_q = (
-            " ".join(short_query.split()[:3])
-            if len(short_query.split()) >= 4
-            else short_query
-        )
-        rows_q3 = await _ddgs_search_safe(
-            f"{broader_q} reddit",
-            max_results=8,
-            backends=("yahoo",),
-        )
+    # Query 3: Ensure independent review/forum sites (GSMArena, RTINGS, TechRadar, SoundGuys, XDA, etc.)
+    if (len(unified_items) < 3 or len(discovered_posts) == 0) and not use_serper:
+        q3 = f"{short_query} review" if len(unified_items) < 3 else f"{short_query} reddit problems"
+        rows_q3 = await _ddgs_search_safe(q3, max_results=8, backends=("yahoo",))
         _ingest_search_rows(rows_q3)
-
-    # Query 4 (only if still 0 web/forum review items at all): clean '<product> review'
-    if not unified_items and not discovered_posts and not use_serper:
-        rows_q4 = await _ddgs_search_safe(
-            f"{short_query} review",
-            max_results=8,
-            backends=("yahoo",),
-        )
-        _ingest_search_rows(rows_q4)
 
     # Prepare Arctic Shift comment trees on top 4 discovered Reddit posts
     discovered_posts.sort(key=lambda x: x[0], reverse=True)
@@ -1196,7 +1191,7 @@ async def _fetch_reddit_source(
         ):
             if isinstance(res, list) and res:
                 unified_items.extend(res)
-            elif r_body and len(r_body.split()) >= 10:
+            elif r_body and len(r_body.split()) >= 6:
                 unified_items.append(
                     {
                         "source": "reddit",

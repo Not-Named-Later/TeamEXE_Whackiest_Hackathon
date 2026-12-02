@@ -138,7 +138,7 @@ def _make_cache_key(url: str, priorities: list[str], specific_query: str) -> str
     canon = _canonicalize_url(url)
     prio_sig = ",".join(sorted(p.lower() for p in priorities))
     q_sig = (specific_query or "").strip().lower()
-    return f"v5|{canon}|{prio_sig}|{q_sig}"
+    return f"v6|{canon}|{prio_sig}|{q_sig}"
 
 
 def _load_disk_cache() -> None:

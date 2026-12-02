@@ -366,6 +366,13 @@ def _has_conflicting_sibling_variant(
     norm_core = [t.lower() for t in core_tokens if t]
     norm_variants = [t.lower() for t in variant_tokens if t]
     target_all = set(norm_core) | set(norm_variants)
+    # Include letter prefixes of glued alphanumeric variants (e.g., 'ce4' -> 'ce')
+    # so 'Nord CE 4' is never falsely flagged as a conflicting sibling of 'Nord CE4'.
+    for v in norm_variants:
+        m_pre = re.match(r"^([a-z]{1,4})(\d{1,3})$", v)
+        if m_pre:
+            target_all.add(m_pre.group(1))
+            target_all.add(m_pre.group(2))
 
     anchor_tokens = set(norm_variants) | (set(norm_core[-1:]) if norm_core else set())
     for idx, tok in enumerate(text_tokens[:-1]):
@@ -428,6 +435,15 @@ def compute_product_match(
             # Match shortened model suffixes like 'xm5' from 'wh-1000xm5'
             short_m = re.search(r"([a-z]{1,3}\d{1,2})$", collapsed)
             if short_m and len(short_m.group(1)) >= 3 and short_m.group(1) in token_set:
+                return True
+        # Match space-split alphanumeric variants: 'ce4' <-> 'ce 4', 's24' <-> 's 24', '12r' <-> '12 r'
+        m_ld = re.match(r"^([a-z]{1,4})(\d{1,3})$", tok)
+        if m_ld:
+            if re.search(rf"\b{re.escape(m_ld.group(1))}[\s-]?{re.escape(m_ld.group(2))}\b", lowered_text):
+                return True
+        m_dl = re.match(r"^(\d{1,3})([a-z]{1,3})$", tok)
+        if m_dl:
+            if re.search(rf"\b{re.escape(m_dl.group(1))}[\s-]?{re.escape(m_dl.group(2))}\b", lowered_text):
                 return True
         return False
 
@@ -530,7 +546,7 @@ def compute_authenticity_score(
             acct_pts += 4
     else:
         # Neutral baseline when external user profile API was rate-limited or non-Reddit source
-        acct_pts = 16 if source in {"hackernews", "stackexchange"} else 14
+        acct_pts = 16 if source in {"reddit", "hackernews", "stackexchange"} else 14
 
     acct_pts = max(0, min(30, acct_pts))
 
